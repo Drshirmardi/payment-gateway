@@ -56,15 +56,19 @@ Verify `X-Payment-Signature` as `sha256=<hex HMAC-SHA256>` with the client's sig
 
 The [VPS command guide](deploy/vps-cutover.md) lists the separate steps for the original host and Production.
 
-1. Rehearse the code locally in `mock`, then deploy a pinned CI image in `live` mode with the installer. The installer asks for the Sadad credentials and a first order ID above every ID already issued on that terminal. It stops unless you confirm those values and the firewall/access conditions.
+1. Rehearse the code locally in `mock`, then use the installer to deploy the CI image in `live` mode. It asks for the three Sadad credentials and one confirmation of the deployment settings.
 2. The original host currently gives `mushroom-deploy` and `mushroom-prod` access to its rootful Docker socket. Rootful Docker access can read host files, including `payment.env`, by mounting them into another container. The live installer requires explicit confirmation that those Docker administrators are trusted with the Sadad credentials. Keep the live data in `/var/lib/payment-gateway/sqlite`, writable only by the Gateway runtime and administrators. Use a fresh live database.
 3. For the temporary live rehearsal, bind external TCP port `38473` to the original host's public IP and allow it only from Production `62.3.41.75/32` in both the provider and host firewalls. This carries API keys, checkout data and Sadad callbacks over unencrypted HTTP between the hosts. Keep the restriction in place and use it only for the owner-approved test window. The public browser and Sadad callback URL remain `https://drshirmardi.com/pay/...` at Production Caddy.
-4. Confirm with Sadad the exact return URL `https://drshirmardi.com/pay/callback/sadad`, the VPG purchase profile and the registered egress IP observed from the container. Stop issuance on any older deployment sharing the terminal and keep its existing Callback route available while it handles outstanding attempts. Compare old payment attempts, sequence state and available merchant records, including failed and unresolved requests. Select `GATEWAY_FIRST_ORDER_ID` above every previously issued order ID for that terminal.
+4. Confirm with Sadad the exact return URL `https://drshirmardi.com/pay/callback/sadad`, the VPG purchase profile and the registered egress IP observed from the container. Pause new direct Sadad payments on older deployments sharing the terminal and leave their callbacks available for outstanding payments.
 5. Import `deploy/payment-gateway.caddy` into the Production Caddy site block, validate and reload Caddy. The route points to `http://87.248.156.103:38473` and checkout POSTs are paused by default. From Production, check `http://87.248.156.103:38473/healthz`. For one approved payment, call the private API from Production over the restricted HTTP route, remove the `respond @payment_start_paused 503` line from the imported snippet and reload Caddy, then open the returned HTTPS checkout URL. Verify Sadad's callback, server-side Verify, amount/order ID, persistence after restart and duplicate callback behavior. Restore the pause line after the test and reload Caddy; retain only sanitized identifiers and status.
 
 If the test fails or payment becomes uncertain, restore the Caddy pause line, reload Caddy, and pause use of the private creation API. The pause blocks checkout `POST` requests while Callback, results, Verify and the database remain available. Reconcile the original bank order before a replacement charge. Close the pilot to new starts again after recording the acceptance result until the product integration is approved.
 
-After disabling new issuance, use a read-only query against each previous Mushroom database that used the terminal. The current schema uses the following tables and sequence. Compare the highest result across databases with the merchant records before selecting the new order ID floor.
+### Bank order numbers
+
+Mushroom and Mana send their own `reference` under their respective client credentials. Both use the same SQLite sequence for Sadad's numeric `OrderId`. In live mode the sequence starts in the current Unix microsecond range, far above typical legacy sequential IDs. Startup keeps whichever is higher, the saved counter or the time-based floor.
+
+Automatic numbering cannot inspect Sadad's history or coordinate multiple independent issuers. If a previous issuer used the same range, or you are restoring a database with missing transactions, set `GATEWAY_FIRST_ORDER_ID` to a verified unused floor above all issued IDs. The installer accepts it as an environment override for that migration. For older Mushroom databases, this read-only query can help establish their high-water mark. Compare the results across deployments with the Sadad merchant records.
 
 ```sql
 BEGIN READ ONLY;
@@ -88,12 +92,12 @@ For a restore rehearsal, use an isolated copy with gateway traffic and external 
 
 ## CI image and first server install
 
-`.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmardi/payment-gateway`. The Actions run summary prints the image digest. Use the full `ghcr.io/drshirmardi/payment-gateway@sha256:...` reference on every server so they pull the same immutable image. The moving `main` tag is for convenience only.
+`.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmardi/payment-gateway`. The installer pulls `:main` by default and pins the resolved digest in its config. To install a specific CI image on every server, pass its digest with `GATEWAY_IMAGE_DIGEST=sha256:...`.
 
-Before installing on the original server, restrict TCP `38473` to Production `62.3.41.75/32` in both the provider and host firewalls. From PowerShell, run this command to download the installer from the public `main` branch and start it interactively:
+Before installing on the original server, restrict TCP `38473` to Production `62.3.41.75/32` in both the provider and host firewalls. Run this command as root on the original server:
 
-```powershell
+```bash
 curl -fsSLo /root/payment-gateway-install.sh https://raw.githubusercontent.com/Drshirmardi/payment-gateway/main/deploy/install.sh && chmod 700 /root/payment-gateway-install.sh && bash /root/payment-gateway-install.sh
 ```
 
-It asks for the image digest, bind IP, public site origin, firewall confirmation, Sadad credentials and a safe initial order ID. It requires explicit acceptance of plain HTTP between the hosts and confirmation that rootful Docker administrators are trusted with the credentials. For a private GHCR package it asks for a username and hidden `read:packages` token; for a public package it pulls without a token. It creates a random pilot API key, installs in live mode, checks `/healthz`, and prints that key once. It creates its own `installer.compose.yml` and stops if its config or data paths already exist; it does not overwrite or delete an existing installation. The direct host route is restricted to Production by the firewall.
+Review the displayed settings, confirm with `y`, then enter the merchant ID, terminal ID and hidden terminal key. Enter each ID exactly as Sadad issued it, including leading zeros. The installer checks `/healthz` and prints a generated pilot API key. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist. For a private GHCR package, use a GitHub username and a token with `read:packages` when prompted.

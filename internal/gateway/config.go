@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -45,8 +46,20 @@ func Open(ctx context.Context, cfg Config) (*Gateway, error) {
 		(public.Scheme != "https" && !(cfg.Mode == "mock" && public.Scheme == "http" && isLoopback(public.Hostname()))) {
 		return nil, errors.New("set GATEWAY_PUBLIC_ORIGIN to an HTTPS origin or loopback HTTP in mock mode")
 	}
-	if cfg.DBPath == "" || cfg.FirstOrderID < 1 {
-		return nil, errors.New("a SQLite path and positive initial order ID are required")
+	if cfg.DBPath == "" {
+		return nil, errors.New("a SQLite path is required")
+	}
+	firstOrderID := cfg.FirstOrderID
+	if firstOrderID == 0 {
+		firstOrderID = 1
+		if cfg.Mode == "live" {
+			// Start outside the low sequential IDs used by the legacy service.
+			// The SQLite counter remains authoritative if it is already higher.
+			firstOrderID = time.Now().UnixMicro()
+		}
+	}
+	if firstOrderID < 1 || firstOrderID == math.MaxInt64 {
+		return nil, errors.New("initial order ID must be positive and leave room for the next order")
 	}
 	if len(cfg.Clients) == 0 {
 		return nil, errors.New("at least one payment client is required")
@@ -82,7 +95,7 @@ func Open(ctx context.Context, cfg Config) (*Gateway, error) {
 		provider = sadad{client: outboundHTTP(), baseURL: sadadOrigin, merchantID: cfg.MerchantID, terminalID: cfg.TerminalID,
 			returnURL: origin + "/pay/callback/sadad", key: key, location: location}
 	}
-	db, err := openStore(ctx, cfg.DBPath, cfg.Mode, cfg.FirstOrderID)
+	db, err := openStore(ctx, cfg.DBPath, cfg.Mode, firstOrderID)
 	if err != nil {
 		return nil, err
 	}

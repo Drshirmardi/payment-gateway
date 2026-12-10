@@ -16,7 +16,7 @@ docker ps --format '{{.Names}} {{.Ports}}'
 wg show interfaces 2>/dev/null || true
 ```
 
-The current host gives `mushroom-deploy` and `mushroom-prod` rootful Docker access. Those accounts can read host files through a separate container, including the live `payment.env`; the installer requires explicit confirmation that they are trusted with the Sadad keys. Rootless Docker would separate the Gateway lifecycle but would not hide host files from those accounts.
+The current host gives `mushroom-deploy` and `mushroom-prod` rootful Docker access. Those accounts can read host files through a separate container, including the live `payment.env`. Confirm that you accept this access before installing.
 
 The installer pulls the exact GHCR image digest built by CI. Run it on the original host after restricting inbound TCP 38473 to Production IP `62.3.41.75` in both the VPS provider firewall and host firewall:
 
@@ -25,7 +25,7 @@ scp deploy/install.sh root@87.248.156.103:/root/payment-gateway-install.sh
 ssh -t root@87.248.156.103 'bash /root/payment-gateway-install.sh'
 ```
 
-The installer requires a pinned `sha256` image digest, live Sadad credentials, an order ID above all previous IDs used on the terminal, the firewall restriction, and explicit acceptance of plain HTTP and current Docker access. It writes `/etc/payment-gateway/payment.env` with mode `0600`, creates a fresh database directory, starts the service in `live` mode and prints the generated pilot API key once. It stops rather than overwrite existing app or data paths.
+Confirm the displayed settings with `y` and enter the three Sadad credentials, including any leading zeros. The installer resolves and pins the CI image digest automatically. It writes `/etc/payment-gateway/payment.env` with mode `0600`, creates a fresh database directory, starts the service in `live` mode and prints the generated pilot API key. It stops if app or data paths already exist. The Gateway allocates Sadad order numbers for both clients using a shared SQLite sequence. See the [bank order number settings](../README.md#bank-order-numbers) when migrating a terminal with overlapping history.
 
 ## Production host
 

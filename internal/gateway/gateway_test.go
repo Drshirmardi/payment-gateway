@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const sampleAPIKey = "sample-mushroom-test-api-key-only"
@@ -150,6 +151,36 @@ func TestMockCheckoutAndBackup(t *testing.T) {
 	}
 }
 
+func TestAutomaticLiveOrderIDs(t *testing.T) {
+	cfg := testConfig(t, "live", "")
+	cfg.FirstOrderID = 0
+	ctx := context.Background()
+	start := time.Now().UnixMicro()
+	g := openTestGateway(t, cfg)
+	input := createPayment{Reference: "shared-reference", Amount: 10000, Description: "Test"}
+	first, _, err := g.create(ctx, "mushroom", input)
+	if err != nil || first.OrderID < start {
+		t.Fatalf("first order ID = %d, error = %v", first.OrderID, err)
+	}
+	second, _, err := g.create(ctx, "mana", input)
+	if err != nil || second.OrderID != first.OrderID+1 {
+		t.Fatalf("second order ID = %d, error = %v", second.OrderID, err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openTestGateway(t, cfg)
+	retry, created, err := reopened.create(ctx, "mushroom", input)
+	if err != nil || created || retry.OrderID != first.OrderID {
+		t.Fatalf("retry order ID = %d, created = %v, error = %v", retry.OrderID, created, err)
+	}
+	input.Reference = "next-reference"
+	next, _, err := reopened.create(ctx, "mushroom", input)
+	if err != nil || next.OrderID <= second.OrderID {
+		t.Fatalf("order ID after restart = %d, error = %v", next.OrderID, err)
+	}
+}
+
 func TestSadadCallbackReconciliationAndWebhook(t *testing.T) {
 	var creates, verifies, deliveries atomic.Int32
 	events := make(chan webhookEvent, 4)
@@ -182,7 +213,8 @@ func TestSadadCallbackReconciliationAndWebhook(t *testing.T) {
 		case "/api/v0/Request/PaymentRequest":
 			creates.Add(1)
 			if body["SignData"] != "5lQ1MkpA7e/oPPHmaeRYbg==" || body["Amount"] != float64(1250000) ||
-				body["OrderId"] != float64(42) || body["ReturnUrl"] != "https://merchant.example/pay/callback/sadad" {
+				body["MerchantId"] != "000123" || body["OrderId"] != float64(42) ||
+				body["ReturnUrl"] != "https://merchant.example/pay/callback/sadad" {
 				t.Error("unexpected Sadad PaymentRequest fields")
 			}
 			io.WriteString(w, `{"ResCode":0,"Token":"simulated-live-token"}`)
@@ -202,7 +234,9 @@ func TestSadadCallbackReconciliationAndWebhook(t *testing.T) {
 	}))
 	defer bankServer.Close()
 
-	g := openTestGateway(t, testConfig(t, "live", receiver.URL))
+	cfg := testConfig(t, "live", receiver.URL)
+	cfg.MerchantID = "000123"
+	g := openTestGateway(t, cfg)
 	provider := g.bank.(sadad)
 	provider.baseURL, provider.client = bankServer.URL, bankServer.Client()
 	g.bank, g.webhookHTTP = provider, receiver.Client()

@@ -27,13 +27,13 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	mode := os.Getenv("GATEWAY_MODE")
-	first := os.Getenv("GATEWAY_FIRST_ORDER_ID")
-	if mode == "mock" && first == "" {
-		first = "1"
-	}
-	firstOrderID, err := strconv.ParseInt(first, 10, 64)
-	if err != nil {
-		return errors.New("set GATEWAY_FIRST_ORDER_ID to a positive integer")
+	var firstOrderID int64
+	if first := os.Getenv("GATEWAY_FIRST_ORDER_ID"); first != "" {
+		value, err := strconv.ParseInt(first, 10, 64)
+		if err != nil || value < 1 {
+			return errors.New("GATEWAY_FIRST_ORDER_ID must be a positive integer when set")
+		}
+		firstOrderID = value
 	}
 
 	clientConfig := os.Getenv("GATEWAY_CLIENTS_JSON")
