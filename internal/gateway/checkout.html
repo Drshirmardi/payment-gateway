@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} | دکتر شیرمردی</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 1.25rem; background: #edf4f0; color: #172f25; font: 1rem/1.8 Tahoma, sans-serif }
+    main { width: min(100%, 28rem); padding: clamp(1.25rem, 5vw, 2.5rem); background: white; border: 1px solid #d5e2da; border-radius: 1.15rem }
+    header { color: #31614a; font-weight: bold }
+    h1 { margin: .55rem 0 1.25rem; font-size: clamp(1.55rem, 5vw, 2rem); line-height: 1.4 }
+    dl { margin: 1.25rem 0; padding: 1rem; border-radius: .75rem; background: #f0f5f2 }
+    dt { color: #385749; font-size: .85rem }
+    dd { margin: 0 0 .55rem; overflow-wrap: anywhere }
+    dd:last-child { margin-bottom: 0 }
+    strong { font-size: 1.45rem }
+    form { margin-block: 1rem }
+    button { width: 100%; padding: .8rem 1rem; border: 0; border-radius: .65rem; background: #176247; color: #fff; font: inherit; font-weight: bold; cursor: pointer }
+    a { color: #14583e; text-underline-offset: .2em }
+    button:focus-visible, a:focus-visible { outline: 3px solid #2577a5; outline-offset: 4px }
+    nav { display: flex; flex-wrap: wrap; gap: .75rem 1rem }
+  </style>
+</head>
+<body>
+  <main>
+    <header>پرداخت دکتر شیرمردی{{if .Mock}} · آزمایشی{{end}}</header>
+    <h1>{{.Title}}</h1>
+    {{if .Message}}<p>{{.Message}}</p>{{end}}
+    <dl>
+      <dt>شرح سفارش</dt>
+      <dd>{{.Payment.Description}}</dd>
+      <dt>مبلغ</dt>
+      <dd><strong>{{.Amount}}</strong> {{.Unit}}</dd>
+      {{if .Payment.BankReference}}<dt>شماره مرجع</dt><dd><bdi>{{.Payment.BankReference}}</bdi></dd>{{end}}
+    </dl>
+    {{if eq .Page "checkout"}}
+    <form method="post"><button type="submit">{{if .Mock}}ادامه به پرداخت آزمایشی{{else}}انتقال به سداد{{end}}</button></form>
+    {{else if eq .Page "mock"}}
+    <form method="post"><button type="submit">شبیه‌سازی پرداخت موفق</button></form>
+    {{end}}
+    <nav>
+      {{if eq .Page "result"}}
+        {{if .CanPay}}<a href="/pay/checkout/{{.Payment.CheckoutToken}}">ادامهٔ پرداخت</a>{{end}}
+        {{if .Waiting}}<a href="/pay/result/{{.Payment.CheckoutToken}}">بررسی دوبارهٔ وضعیت</a>{{end}}
+      {{end}}
+      {{if .ReturnURL}}<a href="{{.ReturnURL}}" rel="noreferrer">بازگشت به برنامه</a>{{end}}
+    </nav>
+  </main>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "mushroom": {
+    "apiKey": "",
+    "returnUrl": "",
+    "webhookUrl": "",
+    "webhookSecret": ""
+  },
+  "mana": {
+    "apiKey": "",
+    "returnUrl": "",
+    "webhookUrl": "",
+    "webhookSecret": ""
+  }
+}

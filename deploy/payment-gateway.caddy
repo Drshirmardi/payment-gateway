@@ -1,0 +1,19 @@
+@payment_browser path /pay/checkout/* /pay/callback/sadad /pay/result/*
+@payment_start_paused {
+	method POST
+	path /pay/checkout/*
+	expression `"{$PAYMENT_GATEWAY_PAUSE_STARTS:true}" != "false"`
+}
+log_skip @payment_browser
+handle @payment_browser {
+	respond @payment_start_paused 503
+	reverse_proxy {$PAYMENT_GATEWAY_UPSTREAM}
+}
+
+@payment_private {
+	path /pay /pay/*
+	not path /pay/checkout/* /pay/callback/sadad /pay/result/*
+}
+handle @payment_private {
+	respond 404
+}

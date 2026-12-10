@@ -1,0 +1,194 @@
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed schema.sql
+var schema string
+
+const (
+	pending        = "PENDING"
+	starting       = "STARTING"
+	redirectReady  = "REDIRECT_READY"
+	reconciliation = "REQUIRES_RECONCILIATION"
+	paid           = "PAID"
+	failed         = "FAILED"
+)
+
+const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference"
+
+type payment struct {
+	OrderID                                                 int64
+	ID, CheckoutToken, Client, Reference                    string
+	Amount                                                  int64
+	Description, Status, BankToken, BankCode, BankReference string
+}
+
+type createPayment struct {
+	Reference   string `json:"reference"`
+	Amount      int64  `json:"amount"`
+	Description string `json:"description"`
+}
+
+type paymentView struct {
+	ID            string `json:"paymentId"`
+	Reference     string `json:"reference"`
+	Amount        int64  `json:"amount"`
+	Currency      string `json:"currency"`
+	Status        string `json:"status"`
+	CheckoutURL   string `json:"checkoutUrl"`
+	BankReference string `json:"bankReference,omitempty"`
+	ResultCode    string `json:"providerResultCode,omitempty"`
+}
+
+func (p payment) view(origin string) paymentView {
+	return paymentView{
+		ID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR",
+		Status: p.Status, CheckoutURL: origin + "/pay/checkout/" + p.CheckoutToken,
+		BankReference: p.BankReference, ResultCode: p.BankCode,
+	}
+}
+
+type scanner interface{ Scan(...any) error }
+
+func readPayment(row scanner) (p payment, err error) {
+	err = row.Scan(&p.OrderID, &p.ID, &p.CheckoutToken, &p.Client, &p.Reference, &p.Amount,
+		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference)
+	return
+}
+
+func openStore(ctx context.Context, path, mode string, firstOrderID int64) (*sql.DB, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	databaseURL := url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}
+	if absolute[0] != '/' {
+		databaseURL.Path = "/" + databaseURL.Path
+	}
+	databaseURL.RawQuery = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+	db, err := sql.Open("sqlite", databaseURL.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := initStore(ctx, db, mode, firstOrderID); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_settings (id,mode,next_order_id) VALUES (1,?,?)
+		ON CONFLICT (id) DO NOTHING`, mode, firstOrderID); err != nil {
+		return err
+	}
+	var storedMode string
+	if err := tx.QueryRowContext(ctx, "SELECT mode FROM gateway_settings WHERE id=1").Scan(&storedMode); err != nil {
+		return err
+	}
+	if mode != storedMode {
+		return errors.New("database mode differs from configured gateway mode")
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE gateway_settings SET next_order_id=max(next_order_id,?) WHERE id=1", firstOrderID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func randomID(size int) string {
+	b := make([]byte, size)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+var errReferenceConflict = errors.New("reference already exists with different payment details")
+
+func (g *Gateway) create(ctx context.Context, client string, input createPayment) (payment, bool, error) {
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return payment{}, false, err
+	}
+	defer tx.Rollback()
+
+	p, err := readPayment(tx.QueryRowContext(ctx, "SELECT "+paymentColumns+" FROM payments WHERE client=? AND reference=?", client, input.Reference))
+	if err == nil {
+		if p.Amount != input.Amount || p.Description != input.Description {
+			return payment{}, false, errReferenceConflict
+		}
+		return p, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return payment{}, false, err
+	}
+
+	var orderID int64
+	err = tx.QueryRowContext(ctx, "UPDATE gateway_settings SET next_order_id=next_order_id+1 WHERE id=1 RETURNING next_order_id-1").Scan(&orderID)
+	if err != nil {
+		return payment{}, false, err
+	}
+	now := time.Now().Unix()
+	p, err = readPayment(tx.QueryRowContext(ctx, `INSERT INTO payments
+		(order_id,id,checkout_token,client,reference,amount,description,status,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,'PENDING',?,?) RETURNING `+paymentColumns,
+		orderID, randomID(16), randomID(32), client, input.Reference, input.Amount, input.Description, now, now))
+	if err != nil {
+		return payment{}, false, err
+	}
+	return p, true, tx.Commit()
+}
+
+func (g *Gateway) settle(ctx context.Context, orderID int64, status, code, reference string, expectedDue int64) error {
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	p, err := readPayment(tx.QueryRowContext(ctx, `UPDATE payments
+		SET status=?,bank_code=?,bank_reference=?,verify_after=NULL,verify_lease_until=NULL,updated_at=?
+		WHERE order_id=? AND status IN ('STARTING','REDIRECT_READY','REQUIRES_RECONCILIATION') AND (CASE WHEN status='STARTING' THEN verify_after ELSE verify_lease_until END)=?
+		RETURNING `+paymentColumns, status, code, reference, now, orderID, expectedDue))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if g.clients[p.Client].WebhookURL != "" {
+		event := webhookEvent{ID: p.ID + "." + status, Type: "payment." + map[string]string{paid: "paid", failed: "failed"}[status], Client: p.Client,
+			PaymentID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR", Status: status, BankReference: reference}
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO outbox (payment_id,payload,next_at) VALUES (?,?,?)", p.ID, string(payload), now); err != nil {
+			return fmt.Errorf("queue payment notification: %w", err)
+		}
+	}
+	return tx.Commit()
+}

@@ -1,0 +1,328 @@
+package gateway
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+const sampleAPIKey = "sample-mushroom-test-api-key-only"
+const sampleWebhookKey = "sample-webhook-signature-test-key"
+
+func testConfig(t *testing.T, mode, webhookURL string) Config {
+	t.Helper()
+	return Config{
+		Mode: mode, Origin: "https://merchant.example", DBPath: filepath.Join(t.TempDir(), "payments.sqlite"), FirstOrderID: 42,
+		MerchantID: "123", TerminalID: "45", TerminalKey: base64.StdEncoding.EncodeToString([]byte("0123456789abcdefghijklmn")),
+		Clients: map[string]Client{
+			"mushroom": {APIKey: sampleAPIKey, WebhookURL: webhookURL, WebhookSecret: sampleWebhookKey},
+			"mana":     {APIKey: "sample-mana-test-api-key-test-only"},
+		},
+	}
+}
+
+func openTestGateway(t *testing.T, cfg Config) *Gateway {
+	t.Helper()
+	g, err := Open(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { g.Close() })
+	return g
+}
+
+func request(handler http.Handler, method, path, contentType, body, key string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if contentType != "" {
+		r.Header.Set("Content-Type", contentType)
+	}
+	if key != "" {
+		r.Header.Set("Authorization", "Bearer "+key)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	return w
+}
+
+func decodePayment(t *testing.T, response *httptest.ResponseRecorder, wantStatus int) paymentView {
+	t.Helper()
+	if response.Code != wantStatus {
+		t.Fatalf("want HTTP %d, received %d: %s", wantStatus, response.Code, response.Body.String())
+	}
+	var view paymentView
+	if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
+
+const createPath = "/pay/api/v1/payments"
+const paymentJSON = `{"reference":"order-1","amount":1250000,"description":"خرید ارزیابی"}`
+
+func TestMockCheckoutAndBackup(t *testing.T) {
+	cfg := testConfig(t, "mock", "")
+	g := openTestGateway(t, cfg)
+	handler := g.Handler()
+	if got := request(handler, "POST", createPath, "application/json", paymentJSON, ""); got.Code != 401 {
+		t.Fatal(got.Code)
+	}
+	created := decodePayment(t, request(handler, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 201)
+	got := decodePayment(t, request(handler, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 200)
+	if got != created {
+		t.Fatalf("idempotent response differs: %#v vs %#v", got, created)
+	}
+	if got := request(handler, "POST", createPath, "application/json", strings.Replace(paymentJSON, "1250000", "250", 1), sampleAPIKey); got.Code != 409 {
+		t.Fatal(got.Code)
+	}
+	if got := request(handler, "GET", createPath+"/"+created.ID, "", "", cfg.Clients["mana"].APIKey); got.Code != 404 {
+		t.Fatal(got.Code)
+	}
+
+	page := request(handler, "GET", created.CheckoutURL, "", "", "")
+	if page.Code != 200 || !strings.Contains(page.Body.String(), "۱۲۵٬۰۰۰") {
+		t.Fatalf("checkout page status %d", page.Code)
+	}
+	start := request(handler, "POST", created.CheckoutURL, "", "", "")
+	if start.Code != 303 || !strings.HasPrefix(start.Header().Get("Location"), "/pay/mock/") {
+		t.Fatal(start.Code, start.Header())
+	}
+	mockURL := start.Header().Get("Location")
+	before := decodePayment(t, request(handler, "GET", createPath+"/"+created.ID, "", "", sampleAPIKey), 200)
+	if before.Status != redirectReady {
+		t.Fatal(before.Status)
+	}
+	confirmed := request(handler, "POST", mockURL, "", "", "")
+	if confirmed.Code != 303 {
+		t.Fatal(confirmed.Code)
+	}
+	result := request(handler, "GET", confirmed.Header().Get("Location"), "", "", "")
+	if result.Code != 200 || !strings.Contains(result.Body.String(), "پرداخت موفق") {
+		t.Fatalf("result page status %d", result.Code)
+	}
+	final := decodePayment(t, request(handler, "GET", createPath+"/"+created.ID, "", "", sampleAPIKey), 200)
+	if final.Status != paid || final.BankReference != "mock-42" {
+		t.Fatalf("unexpected result: %#v", final)
+	}
+
+	snapshot := filepath.Join(t.TempDir(), "backup.sqlite")
+	if err := g.Backup(context.Background(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Backup(context.Background(), snapshot); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("backup must not overwrite: %v", err)
+	}
+	cfg.DBPath = snapshot
+	cfg.Mode = "live"
+	if wrong, err := Open(context.Background(), cfg); err == nil {
+		wrong.Close()
+		t.Fatal("live config opened a mock database")
+	}
+	cfg.Mode = "mock"
+	restored := openTestGateway(t, cfg)
+	var integrity string
+	if err := restored.db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatal(integrity, err)
+	}
+	restoredHandler := restored.Handler()
+	if afterRestore := decodePayment(t, request(restoredHandler, "GET", createPath+"/"+created.ID, "", "", sampleAPIKey), 200); afterRestore != final {
+		t.Fatal(afterRestore)
+	}
+	next := decodePayment(t, request(restoredHandler, "POST", createPath, "application/json", paymentJSON, cfg.Clients["mana"].APIKey), 201)
+	if next.ID == created.ID {
+		t.Fatal("two clients shared the same payment")
+	}
+	var orderID int64
+	if err := restored.db.QueryRow("SELECT order_id FROM payments WHERE id=?", next.ID).Scan(&orderID); err != nil || orderID != 43 {
+		t.Fatal(orderID, err)
+	}
+}
+
+func TestSadadCallbackReconciliationAndWebhook(t *testing.T) {
+	var creates, verifies, deliveries atomic.Int32
+	events := make(chan webhookEvent, 4)
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mac := hmac.New(sha256.New, []byte(sampleWebhookKey))
+		mac.Write([]byte(r.Header.Get("X-Payment-Timestamp") + "." + string(body)))
+		if r.Header.Get("X-Payment-Signature") != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+			t.Error("invalid webhook signature")
+		}
+		var event webhookEvent
+		if err := json.Unmarshal(body, &event); err != nil {
+			t.Error(err)
+		}
+		events <- event
+		if deliveries.Add(1) == 1 {
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer receiver.Close()
+
+	bankServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		switch r.URL.Path {
+		case "/api/v0/Request/PaymentRequest":
+			creates.Add(1)
+			if body["SignData"] != "5lQ1MkpA7e/oPPHmaeRYbg==" || body["Amount"] != float64(1250000) ||
+				body["OrderId"] != float64(42) || body["ReturnUrl"] != "https://merchant.example/pay/callback/sadad" {
+				t.Error("unexpected Sadad PaymentRequest fields")
+			}
+			io.WriteString(w, `{"ResCode":0,"Token":"simulated-live-token"}`)
+		case "/api/v0/Advice/Verify":
+			if body["Token"] != "simulated-live-token" || body["SignData"] == nil {
+				t.Error("unexpected Verify fields")
+			}
+			if verifies.Add(1) == 1 {
+				w.WriteHeader(503)
+				return
+			}
+			io.WriteString(w, `{"ResCode":"100","OrderId":"42","Amount":1250000,"RetrivalRefNo":123456789}`)
+		default:
+			t.Error("unexpected bank path")
+			w.WriteHeader(404)
+		}
+	}))
+	defer bankServer.Close()
+
+	g := openTestGateway(t, testConfig(t, "live", receiver.URL))
+	provider := g.bank.(sadad)
+	provider.baseURL, provider.client = bankServer.URL, bankServer.Client()
+	g.bank, g.webhookHTTP = provider, receiver.Client()
+	h := g.Handler()
+	p := decodePayment(t, request(h, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 201)
+	concurrentStarts := make(chan *httptest.ResponseRecorder, 8)
+	for range 8 {
+		go func() { concurrentStarts <- request(h, "POST", p.CheckoutURL, "", "", "") }()
+	}
+	for range 8 {
+		response := <-concurrentStarts
+		if response.Code != http.StatusSeeOther {
+			t.Fatal(response.Code)
+		}
+	}
+	for range 2 {
+		started := request(h, "POST", p.CheckoutURL, "", "", "")
+		if started.Code != 303 || started.Header().Get("Location") != sadadOrigin+"/VPG/Purchase?Token=simulated-live-token" {
+			t.Fatal(started.Code, started.Header())
+		}
+	}
+	if creates.Load() != 1 {
+		t.Fatal("duplicate bank request")
+	}
+	const callback = "/pay/callback/sadad"
+	const form = "application/x-www-form-urlencoded"
+	if code := request(h, "POST", callback, form, "OrderId=42&token=wrong&ResCode=0", "").Code; code != 404 {
+		t.Fatal(code)
+	}
+	if code := request(h, "POST", callback, form, "OrderId=42&Token=one&token=two&ResCode=0", "").Code; code != 400 {
+		t.Fatal(code)
+	}
+	payload := url.Values{"OrderId": {"42"}, "token": {"simulated-live-token"}, "ResCode": {"0"}}.Encode()
+	if code := request(h, "POST", callback, form, payload, "").Code; code != 303 {
+		t.Fatal(code)
+	}
+	state := func() paymentView {
+		return decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
+	}
+	if got := state(); got.Status != reconciliation {
+		t.Fatal(got.Status)
+	}
+	if _, err := g.db.Exec("UPDATE payments SET verify_after=1 WHERE order_id=42"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got.Status != paid || got.BankReference != "123456789" {
+		t.Fatal(got)
+	}
+	if code := request(h, "POST", callback, form, payload, "").Code; code != 303 || verifies.Load() != 2 {
+		t.Fatal(code, verifies.Load())
+	}
+
+	if err := g.dispatchWebhooks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.db.Exec("UPDATE outbox SET next_at=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.dispatchWebhooks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var attempts, delivered int
+	if err := g.db.QueryRow("SELECT attempts,delivered_at IS NOT NULL FROM outbox").Scan(&attempts, &delivered); err != nil || attempts != 2 || delivered != 1 {
+		t.Fatal(attempts, delivered, err)
+	}
+	first, second := <-events, <-events
+	if first != second || second.Type != "payment.paid" || second.Status != paid || second.Amount != 1250000 || second.Reference != "order-1" {
+		t.Fatal(first, second)
+	}
+}
+
+type failingBank struct {
+	requests int
+	mismatch bool
+}
+
+func (b *failingBank) request(_ context.Context, _ payment) (bankReply, error) {
+	b.requests++
+	if b.mismatch {
+		return bankReply{Code: "0", Token: "fake-token"}, nil
+	}
+	return bankReply{}, errors.New("lost bank response")
+}
+
+func (*failingBank) verify(_ context.Context, _ string) (bankReply, error) {
+	return bankReply{Code: "0", OrderID: 42, Amount: 1}, nil
+}
+
+func (*failingBank) purchaseURL(payment) string { return "https://bank.example/checkout" }
+
+func TestAmbiguousBankRequestAndProofMismatch(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		mismatch bool
+	}{
+		{"request timeout", false}, {"verify amount mismatch", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			g := openTestGateway(t, testConfig(t, "live", ""))
+			b := &failingBank{mismatch: scenario.mismatch}
+			g.bank = b
+			h := g.Handler()
+			p := decodePayment(t, request(h, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 201)
+			for range 2 {
+				request(h, "POST", p.CheckoutURL, "", "", "")
+			}
+			if scenario.mismatch {
+				request(h, "POST", "/pay/callback/sadad", "application/x-www-form-urlencoded", "OrderId=42&token=fake-token&ResCode=0", "")
+			}
+			updated := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
+			if updated.Status != reconciliation || b.requests != 1 {
+				t.Fatal(updated.Status, b.requests)
+			}
+			var count int
+			if err := g.db.QueryRow("SELECT count(*) FROM outbox").Scan(&count); err != nil || count != 0 {
+				t.Fatal(err, count)
+			}
+		})
+	}
+}

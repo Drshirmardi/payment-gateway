@@ -28,7 +28,17 @@ go.work.sum
 
 # env file
 .env
+.env.*
+!.env.example
 
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Gateway configuration and local payment data
+/clients.json
+/sadad.json
+/*.sqlite
+/*.sqlite-*
+/data/
+/gateway

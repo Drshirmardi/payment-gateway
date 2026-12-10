@@ -1,0 +1,339 @@
+package gateway
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+//go:embed checkout.html
+var checkoutHTML string
+var pages = template.Must(template.New("payment").Parse(checkoutHTML))
+var referencePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+func validReference(s string) bool { return referencePattern.MatchString(s) }
+
+func (g *Gateway) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", g.health)
+	mux.HandleFunc("POST /pay/api/v1/payments", g.createPayment)
+	mux.HandleFunc("GET /pay/api/v1/payments/{id}", g.getPayment)
+	mux.HandleFunc("GET /pay/checkout/{token}", g.checkout)
+	mux.HandleFunc("POST /pay/checkout/{token}", g.beginPayment)
+	mux.HandleFunc("POST /pay/callback/sadad", g.callback)
+	mux.HandleFunc("GET /pay/result/{token}", g.result)
+	if g.mode == "mock" {
+		mux.HandleFunc("GET /pay/mock/{token}", g.mockCheckout)
+		mux.HandleFunc("POST /pay/mock/{token}", g.mockConfirm)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "same-origin")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (g *Gateway) health(w http.ResponseWriter, r *http.Request) {
+	if err := g.db.PingContext(r.Context()); err != nil {
+		unavailable(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (g *Gateway) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
+	scheme, key, found := strings.Cut(r.Header.Get("Authorization"), " ")
+	if found && strings.EqualFold(scheme, "Bearer") && validSecret(key) {
+		provided := sha256.Sum256([]byte(key))
+		for name, client := range g.clients {
+			expected := sha256.Sum256([]byte(client.APIKey))
+			if subtle.ConstantTimeCompare(provided[:], expected[:]) == 1 {
+				return name, true
+			}
+		}
+	}
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeError(w, http.StatusUnauthorized, "UNAUTHORIZED")
+	return "", false
+}
+
+func (g *Gateway) createPayment(w http.ResponseWriter, r *http.Request) {
+	client, ok := g.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if !hasContentType(r, "application/json") {
+		writeError(w, 415, "EXPECTED_JSON")
+		return
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	decoder.DisallowUnknownFields()
+	var input createPayment
+	if err := decoder.Decode(&input); err != nil || decoder.Decode(new(any)) != io.EOF {
+		writeError(w, 400, "INVALID_PAYMENT")
+		return
+	}
+	input.Description = strings.TrimSpace(input.Description)
+	if !validReference(input.Reference) || input.Amount <= 0 || input.Amount > 1<<53-1 || input.Description == "" ||
+		!utf8.ValidString(input.Description) || utf8.RuneCountInString(input.Description) > 160 {
+		writeError(w, 400, "INVALID_PAYMENT")
+		return
+	}
+	p, created, err := g.create(r.Context(), client, input)
+	if errors.Is(err, errReferenceConflict) {
+		writeError(w, 409, "REFERENCE_CONFLICT")
+		return
+	}
+	if err != nil {
+		unavailable(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, p.view(g.origin))
+}
+
+func (g *Gateway) getPayment(w http.ResponseWriter, r *http.Request) {
+	client, ok := g.authenticate(w, r)
+	if !ok {
+		return
+	}
+	p, err := readPayment(g.db.QueryRowContext(r.Context(), "SELECT "+paymentColumns+" FROM payments WHERE id=? AND client=?", r.PathValue("id"), client))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, 404, "PAYMENT_NOT_FOUND")
+		return
+	}
+	if err != nil {
+		unavailable(w, err)
+		return
+	}
+	writeJSON(w, 200, p.view(g.origin))
+}
+
+func (g *Gateway) checkout(w http.ResponseWriter, r *http.Request) {
+	p, ok := g.checkoutPayment(w, r)
+	if !ok {
+		return
+	}
+	if p.Status != pending && p.Status != redirectReady {
+		http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
+		return
+	}
+	g.render(w, p, "checkout", "پرداخت سفارش", "", true)
+}
+
+func (g *Gateway) beginPayment(w http.ResponseWriter, r *http.Request) {
+	if !g.sameOrigin(r) {
+		writeError(w, 403, "INVALID_ORIGIN")
+		return
+	}
+	p, ok := g.checkoutPayment(w, r)
+	if !ok {
+		return
+	}
+	if p.Status == pending {
+		updated, err := g.start(r.Context(), p.CheckoutToken)
+		if err != nil {
+			unavailable(w, err)
+			return
+		}
+		p = updated
+	}
+	if p.Status == redirectReady {
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		http.Redirect(w, r, g.bank.purchaseURL(p), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
+}
+
+func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
+	if g.mode != "live" {
+		http.NotFound(w, r)
+		return
+	}
+	if !hasContentType(r, "application/x-www-form-urlencoded") {
+		writeError(w, 415, "EXPECTED_FORM")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16384)
+	if err := r.ParseForm(); err != nil {
+		writeError(w, 400, "INVALID_CALLBACK")
+		return
+	}
+	for _, field := range []string{"OrderId", "Token", "token", "ResCode"} {
+		if len(r.PostForm[field]) > 1 {
+			writeError(w, 400, "INVALID_CALLBACK")
+			return
+		}
+	}
+	orderID, orderErr := strconv.ParseInt(r.PostForm.Get("OrderId"), 10, 64)
+	_, codeErr := strconv.ParseInt(r.PostForm.Get("ResCode"), 10, 32)
+	bankToken := r.PostForm.Get("Token")
+	if !r.PostForm.Has("Token") {
+		bankToken = r.PostForm.Get("token")
+	}
+	if orderErr != nil || orderID <= 0 || codeErr != nil || bankToken == "" || len(bankToken) > 1024 ||
+		(r.PostForm.Has("token") && r.PostForm.Get("token") != bankToken) {
+		writeError(w, 400, "INVALID_CALLBACK")
+		return
+	}
+	p, err := readPayment(g.db.QueryRowContext(r.Context(), "SELECT "+paymentColumns+" FROM payments WHERE order_id=?", orderID))
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (p.BankToken == "" || subtle.ConstantTimeCompare([]byte(p.BankToken), []byte(bankToken)) != 1)) {
+		writeError(w, 404, "PAYMENT_NOT_FOUND")
+		return
+	}
+	if err != nil {
+		unavailable(w, err)
+		return
+	}
+	if err := g.verify(r.Context(), p.OrderID, true); err != nil {
+		unavailable(w, err)
+		return
+	}
+	http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
+}
+
+func (g *Gateway) result(w http.ResponseWriter, r *http.Request) {
+	p, ok := g.checkoutPayment(w, r)
+	if !ok {
+		return
+	}
+	title := "پرداخت در انتظار تأیید"
+	message := "برای مشاهدهٔ وضعیت، صفحه را دوباره بررسی کنید."
+	if p.Status == paid {
+		title, message = "پرداخت موفق", "پرداخت شما تأیید شد."
+	}
+	if p.Status == failed {
+		title, message = "پرداخت ناموفق", "این تراکنش نهایی نشد."
+	}
+	g.render(w, p, "result", title, message, p.Status == pending || p.Status == redirectReady)
+}
+
+func (g *Gateway) mockCheckout(w http.ResponseWriter, r *http.Request) {
+	p, ok := g.checkoutPayment(w, r)
+	if !ok {
+		return
+	}
+	if p.Status != redirectReady {
+		http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
+		return
+	}
+	g.render(w, p, "mock", "پرداخت آزمایشی", "", true)
+}
+
+func (g *Gateway) mockConfirm(w http.ResponseWriter, r *http.Request) {
+	if !g.sameOrigin(r) {
+		writeError(w, 403, "INVALID_ORIGIN")
+		return
+	}
+	p, ok := g.checkoutPayment(w, r)
+	if !ok {
+		return
+	}
+	if err := g.verify(r.Context(), p.OrderID, true); err != nil {
+		unavailable(w, err)
+		return
+	}
+	http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
+}
+
+func (g *Gateway) checkoutPayment(w http.ResponseWriter, r *http.Request) (payment, bool) {
+	token := r.PathValue("token")
+	if len(token) != 64 {
+		http.NotFound(w, r)
+		return payment{}, false
+	}
+	if _, err := hex.DecodeString(token); err != nil {
+		http.NotFound(w, r)
+		return payment{}, false
+	}
+	p, err := g.byCheckout(r.Context(), token)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return payment{}, false
+	}
+	if err != nil {
+		unavailable(w, err)
+		return payment{}, false
+	}
+	return p, true
+}
+
+func (g *Gateway) sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	return r.Header.Get("Sec-Fetch-Site") != "cross-site" && (origin == "" || origin == g.origin)
+}
+
+func (g *Gateway) render(w http.ResponseWriter, p payment, page, title, message string, canPay bool) {
+	amount, unit := p.Amount, "ریال"
+	if amount%10 == 0 {
+		amount, unit = amount/10, "تومان"
+	}
+	data := struct {
+		Payment                                       payment
+		Page, Title, Message, Amount, Unit, ReturnURL string
+		CanPay, Mock, Waiting                         bool
+	}{p, page, title, message, formatAmount(amount), unit, g.clients[p.Client].ReturnURL, canPay, g.mode == "mock",
+		p.Status != paid && p.Status != failed}
+	var html bytes.Buffer
+	if err := pages.Execute(&html, data); err != nil {
+		unavailable(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://sadad.shaparak.ir")
+	_, _ = w.Write(html.Bytes())
+}
+
+func formatAmount(amount int64) string {
+	digits := strconv.FormatInt(amount, 10)
+	var output strings.Builder
+	for i, digit := range digits {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			output.WriteRune('٬')
+		}
+		output.WriteRune('۰' + digit - '0')
+	}
+	return output.String()
+}
+
+func hasContentType(r *http.Request, want string) bool {
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && contentType == want
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]string{"error": code})
+}
+
+func unavailable(w http.ResponseWriter, err error) {
+	slog.Error("gateway operation failed", "type", errorType(err))
+	writeError(w, http.StatusServiceUnavailable, "TEMPORARILY_UNAVAILABLE")
+}
+
+func errorType(err error) string { return fmt.Sprintf("%T", err) }
