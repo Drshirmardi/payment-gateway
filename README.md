@@ -90,11 +90,10 @@ For a restore rehearsal, use an isolated copy with gateway traffic and external 
 
 `.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmardi/payment-gateway`. The Actions run summary prints the image digest. Use the full `ghcr.io/drshirmardi/payment-gateway@sha256:...` reference on every server so they pull the same immutable image. The moving `main` tag is for convenience only.
 
-Before installing on the original server, restrict TCP `38473` to Production `62.3.41.75/32` in both the provider and host firewalls. Copy the additive installer and run it interactively:
+Before installing on the original server, restrict TCP `38473` to Production `62.3.41.75/32` in both the provider and host firewalls. From PowerShell, run this command to download the installer from the public `main` branch and start it interactively:
 
-```bash
-scp deploy/install.sh root@87.248.156.103:/root/payment-gateway-install.sh
-ssh -t root@87.248.156.103 'bash /root/payment-gateway-install.sh'
+```powershell
+ssh -t root@87.248.156.103 'curl -fsSLo /root/payment-gateway-install.sh https://raw.githubusercontent.com/Drshirmardi/payment-gateway/main/deploy/install.sh && chmod 700 /root/payment-gateway-install.sh && bash /root/payment-gateway-install.sh'
 ```
 
 It asks for the image digest, bind IP, public site origin, firewall confirmation, Sadad credentials and a safe initial order ID. It requires explicit acceptance of plain HTTP between the hosts and confirmation that rootful Docker administrators are trusted with the credentials. For a private GHCR package it asks for a username and hidden `read:packages` token; for a public package it pulls without a token. It creates a random pilot API key, installs in live mode, checks `/healthz`, and prints that key once. It creates its own `installer.compose.yml` and stops if its config or data paths already exist; it does not overwrite or delete an existing installation. The direct host route is restricted to Production by the firewall.
