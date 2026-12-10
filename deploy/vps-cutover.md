@@ -39,7 +39,7 @@ command -v docker >/dev/null && docker ps --format '{{.Names}} {{.Ports}}'
 wg show interfaces 2>/dev/null || true
 ```
 
-For the first connectivity rehearsal, bind port 8080 to `87.248.156.103` and allow only source `62.3.41.75/32` to reach TCP 8080 in both the VPS provider firewall and host firewall. Keep the test to `GET /healthz`; do not send payment requests or bank callbacks over this plain HTTP link. Do not import the payment Caddy routes for live use until upstream TLS is enabled and verified.
+For the first connectivity rehearsal, bind external port `38473` to `87.248.156.103` and allow only source `62.3.41.75/32` to reach TCP 38473 in both the VPS provider firewall and host firewall. Keep the test to `GET /healthz`; do not send payment requests or bank callbacks over this plain HTTP link. Do not import the payment Caddy routes for live use until upstream TLS is enabled and verified.
 
 After upstream TLS is configured, copy `deploy/payment-gateway.caddy` to a directory readable by Caddy and import it inside the existing `drshirmardi.com` site block. Use the same environment values for config validation, reload and subsequent Caddy restarts. On a host installation using the standard Caddyfile, set `PAYMENT_GATEWAY_UPSTREAM` to the verified HTTPS upstream and keep new payment starts paused.
 
@@ -68,6 +68,7 @@ Fill `/etc/payment-gateway/payment.env` with the values from `.env.example`. Use
 ```dotenv
 GATEWAY_ENV_FILE=/etc/payment-gateway/payment.env
 GATEWAY_BIND_IP=87.248.156.103
+GATEWAY_PUBLIC_PORT=38473
 GATEWAY_FIRST_ORDER_ID=1
 GATEWAY_IMAGE=payment-gateway:rc-verify
 GATEWAY_MODE=mock
@@ -88,7 +89,7 @@ dc=(docker compose --env-file /etc/payment-gateway/payment.env -f compose.yml -f
 From Production, check the direct upstream health endpoint. This is a health-only HTTP check; payment traffic remains disabled until TLS is set up.
 
 ```bash
-curl -fsS http://87.248.156.103:8080/healthz
+curl -fsS http://87.248.156.103:38473/healthz
 ```
 
 Do not enable payments over plain HTTP. After upstream TLS, Sadad approval and the order floor are verified, set `GATEWAY_MODE=live`, add the Sadad values to `payment.env`, re-create the container, then enable new starts only for the owner-approved test window. Use the private API request below with the approved amount in rial. Save the reference and resulting payment ID. Open the returned checkout URL privately to complete the payment.

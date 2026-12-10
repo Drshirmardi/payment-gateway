@@ -38,7 +38,7 @@ jobs:
       contents: read
       packages: write
     env:
-      IMAGE_NAME: ghcr.io/drshirmradi/payment-gateway
+      IMAGE_NAME: ghcr.io/drshirmardi/payment-gateway
     steps:
       - name: Check out source
         uses: actions/checkout@v6

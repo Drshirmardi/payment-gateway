@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-readonly IMAGE_NAME='ghcr.io/drshirmradi/payment-gateway'
+readonly IMAGE_NAME='ghcr.io/drshirmardi/payment-gateway'
 readonly ENV_DIR='/etc/payment-gateway'
 readonly ENV_FILE="$ENV_DIR/payment.env"
 readonly APP_DIR='/opt/payment-gateway'
@@ -11,9 +11,10 @@ readonly DATA_DIR='/var/lib/payment-gateway/sqlite'
 readonly DEFAULT_BIND_IP='87.248.156.103'
 readonly DEFAULT_PRODUCTION_IP='62.3.41.75'
 readonly DEFAULT_ORIGIN='https://drshirmardi.com'
+readonly DEFAULT_PUBLIC_PORT='38473'
 
 die() {
-  printf 'خطا: %s\n' "$1" >&2
+  printf 'Error: %s\n' "$1" >&2
   exit 1
 }
 
@@ -24,64 +25,68 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ ${EUID:-$(id -u)} -eq 0 ]] || die 'این نصب‌کننده را با root اجرا کن.'
-[[ -t 0 && -t 1 ]] || die 'این اسکریپت باید در ترمینال تعاملی اجرا شود.'
-[[ $(uname -m) == x86_64 ]] || die 'این image برای linux/amd64 ساخته می‌شود.'
-command -v docker >/dev/null 2>&1 || die 'Docker نصب نیست.'
-command -v curl >/dev/null 2>&1 || die 'curl نصب نیست.'
-command -v openssl >/dev/null 2>&1 || die 'openssl نصب نیست.'
-docker compose version >/dev/null 2>&1 || die 'Docker Compose در دسترس نیست.'
+[[ ${EUID:-$(id -u)} -eq 0 ]] || die 'Run this installer as root.'
+[[ -t 0 && -t 1 ]] || die 'This installer must run in an interactive terminal.'
+[[ $(uname -m) == x86_64 ]] || die 'This image is built for linux/amd64.'
+command -v docker >/dev/null 2>&1 || die 'Docker is not installed.'
+command -v curl >/dev/null 2>&1 || die 'curl is not installed.'
+command -v openssl >/dev/null 2>&1 || die 'openssl is not installed.'
+docker compose version >/dev/null 2>&1 || die 'Docker Compose is not available.'
 
 if [[ -e "$ENV_FILE" || -L "$ENV_FILE" || -e "$COMPOSE_FILE" || -L "$COMPOSE_FILE" ]]; then
-  die 'فایل نصب قبلی پیدا شد؛ هیچ فایلی بازنویسی نشد.'
+  die 'An existing installation file was found. No files were overwritten.'
 fi
 if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
-  die "$APP_DIR از قبل وجود دارد؛ برای محافظت از فایل‌های قبلی، نصب متوقف شد."
+  die "$APP_DIR already exists. Installation stopped to protect existing files."
 fi
 if [[ -n "$(docker ps -aq --filter label=com.docker.compose.project=payment-gateway)" ]]; then
-  die 'پروژهٔ Docker با نام payment-gateway وجود دارد؛ چیزی تغییر نکرد.'
+  die 'A Docker project named payment-gateway already exists. Nothing was changed.'
 fi
 if [[ -e "$DATA_DIR" || -L "$DATA_DIR" ]]; then
-  die "$DATA_DIR از قبل وجود دارد؛ برای محافظت از داده‌های قبلی، نصب متوقف شد."
+  die "$DATA_DIR already exists. Installation stopped to protect existing data."
 fi
-[[ ! -e "$ENV_DIR" || -d "$ENV_DIR" ]] || die "$ENV_DIR مسیر پوشه نیست."
+[[ ! -e "$ENV_DIR" || -d "$ENV_DIR" ]] || die "$ENV_DIR exists and is not a directory."
 
-printf 'نصب اولیهٔ Payment Gateway در حالت mock انجام می‌شود؛ کلید سداد وارد نکن.\n'
-printf 'اول در فایروال پنل سرور فقط TCP 8080 از IP سرور Production مجاز کن.\n'
-read -r -p "IP سرور Production [${DEFAULT_PRODUCTION_IP}]: " production_ip
+printf 'This installer sets up Payment Gateway in mock mode only. Do not enter Sadad credentials.\n'
+printf 'In the server firewall, allow TCP %s only from the Production server IP.\n' "$DEFAULT_PUBLIC_PORT"
+read -r -p "Production server IP [${DEFAULT_PRODUCTION_IP}]: " production_ip
 production_ip=${production_ip:-$DEFAULT_PRODUCTION_IP}
-[[ $production_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'IP سرور Production معتبر نیست.'
-read -r -p 'قانون فایروال پنل اعمال شده؟ برای ادامه yes بنویس: ' firewall_confirm
-[[ $firewall_confirm == yes ]] || die 'فایروال را محدود کن و نصب‌کننده را دوباره اجرا کن.'
+[[ $production_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Production server IP is invalid.'
+read -r -p 'Are both provider and host firewalls restricted to this source IP and port? Type yes to continue: ' firewall_confirm
+[[ $firewall_confirm == yes ]] || die 'Restrict both firewall rules, then run this installer again.'
 
-read -r -p "IP اتصال Gateway [${DEFAULT_BIND_IP}]: " bind_ip
+read -r -p "Gateway bind IP [${DEFAULT_BIND_IP}]: " bind_ip
 bind_ip=${bind_ip:-$DEFAULT_BIND_IP}
-[[ $bind_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'IP اتصال Gateway معتبر نیست.'
-ip -o -4 addr show | awk '{sub(/\/.*/, "", $4); print $4}' | grep -Fxq "$bind_ip" || die 'این IP روی سرور نصب‌شده نیست.'
+[[ $bind_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Gateway bind IP is invalid.'
+ip -o -4 addr show | awk '{sub(/\/.*/, "", $4); print $4}' | grep -Fxq "$bind_ip" || die 'This IP is not assigned to this server.'
 
-read -r -p "آدرس اصلی سایت [${DEFAULT_ORIGIN}]: " public_origin
+read -r -p "Public site origin [${DEFAULT_ORIGIN}]: " public_origin
 public_origin=${public_origin:-$DEFAULT_ORIGIN}
-[[ $public_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die 'آدرس باید HTTPS و بدون path باشد.'
+[[ $public_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die 'The origin must use HTTPS and must not include a path.'
 
-read -r -p 'Image digest خروجی GitHub Actions (sha256:...): ' image_digest
-[[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 'digest باید sha256 و 64 رقم هگز باشد.'
+read -r -p "External Gateway port [${DEFAULT_PUBLIC_PORT}]: " public_port
+public_port=${public_port:-$DEFAULT_PUBLIC_PORT}
+[[ $public_port =~ ^[0-9]{1,5}$ ]] && (( 10#$public_port >= 1024 && 10#$public_port <= 65535 )) || die 'The external port must be a number from 1024 to 65535.'
+
+read -r -p 'GitHub Actions image digest (sha256:...): ' image_digest
+[[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 'The digest must use sha256 and contain 64 hexadecimal characters.'
 image_ref="$IMAGE_NAME@$image_digest"
 
 docker_config=$(mktemp -d /tmp/payment-gateway-docker.XXXXXX)
 export DOCKER_CONFIG="$docker_config"
 if ! docker pull "$image_ref" >/dev/null 2>&1; then
-  printf 'دریافت عمومی image ممکن نشد؛ برای package خصوصی توکن read:packages لازم است.\n'
+  printf 'The image could not be pulled anonymously. A read:packages token is required for a private package.\n'
   read -r -p 'GitHub username: ' gh_user
-  [[ -n $gh_user ]] || die 'GitHub username خالی است.'
-  read -r -s -p 'GitHub token با دسترسی read:packages: ' gh_token
+  [[ -n $gh_user ]] || die 'GitHub username cannot be empty.'
+  read -r -s -p 'GitHub token with read:packages access: ' gh_token
   printf '\n'
-  [[ -n $gh_token ]] || die 'توکن خالی است.'
+  [[ -n $gh_token ]] || die 'The token cannot be empty.'
   if ! printf '%s' "$gh_token" | docker login ghcr.io --username "$gh_user" --password-stdin >/dev/null; then
     unset gh_token
-    die 'ورود به GHCR ناموفق بود.'
+    die 'GHCR login failed.'
   fi
   unset gh_token
-  docker pull "$image_ref" >/dev/null || die 'دریافت image از GHCR ناموفق بود.'
+  docker pull "$image_ref" >/dev/null || die 'Pulling the image from GHCR failed.'
 fi
 docker logout ghcr.io >/dev/null 2>&1 || true
 
@@ -96,6 +101,7 @@ install -d -o 65532 -g 65532 -m 0700 "$DATA_DIR"
 {
   printf 'GATEWAY_ENV_FILE=%s\n' "$ENV_FILE"
   printf 'GATEWAY_BIND_IP=%s\n' "$bind_ip"
+  printf 'GATEWAY_PUBLIC_PORT=%s\n' "$public_port"
   printf 'GATEWAY_FIRST_ORDER_ID=1\n'
   printf 'GATEWAY_IMAGE=%s\n' "$image_ref"
   printf 'GATEWAY_MODE=mock\n'
@@ -118,8 +124,8 @@ services:
       GATEWAY_LISTEN: ":8080"
       GATEWAY_DB_PATH: /data/payments.sqlite
     ports:
-      - "127.0.0.1:8080:8080"
-      - "${GATEWAY_BIND_IP:?set the bind IP}:8080:8080"
+      - "127.0.0.1:${GATEWAY_PUBLIC_PORT:?set the public port}:8080"
+      - "${GATEWAY_BIND_IP:?set the bind IP}:${GATEWAY_PUBLIC_PORT:?set the public port}:8080"
     volumes:
       - type: bind
         source: /var/lib/payment-gateway/sqlite
@@ -138,12 +144,12 @@ YAML
 chmod 0644 "$COMPOSE_FILE"
 
 compose=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
-"${compose[@]}" config --quiet || die 'تنظیم Compose معتبر نیست؛ فایل‌ها برای بررسی باقی ماندند.'
-"${compose[@]}" up -d --no-build --pull never || die 'اجرای کانتینر ناموفق بود؛ فایل‌ها برای بررسی باقی ماندند.'
+"${compose[@]}" config --quiet || die 'Compose configuration is invalid. Files were kept for inspection.'
+"${compose[@]}" up -d --no-build --pull never || die 'Starting the container failed. Files were kept for inspection.'
 
 healthy=false
 for _ in $(seq 1 30); do
-  if curl --fail --silent --show-error http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+  if curl --fail --silent --show-error "http://127.0.0.1:${public_port}/healthz" >/dev/null 2>&1; then
     healthy=true
     break
   fi
@@ -152,13 +158,13 @@ done
 
 if [[ $healthy != true ]]; then
   "${compose[@]}" logs --tail=50 gateway >&2 || true
-  die 'سرویس بالا نیامد؛ لاگ بالا را بررسی کن. داده یا فایل تنظیمات حذف نشد.'
+  die 'The service did not become healthy. Review the logs above. No data or configuration was removed.'
 fi
 
-printf '\nGateway در حالت mock نصب شد.\n'
-printf 'سلامت محلی: http://127.0.0.1:8080/healthz\n'
-printf 'آدرس برای بررسی از Production: http://%s:8080/healthz\n' "$bind_ip"
-printf 'Image ثابت استفاده‌شده: %s\n' "$image_ref"
-printf 'Pilot API key (فقط یک بار نمایش داده می‌شود): %s\n' "$api_key"
-printf 'کلید واقعی سداد وارد نشده و پرداخت واقعی فعال نیست.\n'
-printf 'فایل env: %s (مجوز 0600)\n' "$ENV_FILE"
+printf '\nGateway installed in mock mode.\n'
+printf 'Local health check: http://127.0.0.1:%s/healthz\n' "$public_port"
+printf 'Production health check: http://%s:%s/healthz\n' "$bind_ip" "$public_port"
+printf 'Pinned image: %s\n' "$image_ref"
+printf 'Pilot API key (shown only once): %s\n' "$api_key"
+printf 'No live Sadad credentials were configured. Real payments are disabled.\n'
+printf 'Environment file: %s (mode 0600)\n' "$ENV_FILE"
