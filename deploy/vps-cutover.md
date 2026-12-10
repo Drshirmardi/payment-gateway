@@ -39,17 +39,15 @@ wg show interfaces 2>/dev/null || true
 
 Bind external port `38473` to `87.248.156.103` and allow only source `62.3.41.75/32` to reach TCP 38473 in both the VPS provider firewall and host firewall. This temporary route is plain HTTP and exposes API keys, checkout data and callbacks to anyone able to observe that network path. Keep the source restriction in place and use the route only for the approved live test window. Public browser and Sadad traffic still uses the existing HTTPS site at `drshirmardi.com`.
 
-Copy `deploy/payment-gateway.caddy` to a directory readable by Caddy and import it inside the existing `drshirmardi.com` site block. For this temporary setup, set `PAYMENT_GATEWAY_UPSTREAM` to the HTTP Gateway address and keep new payment starts paused until the test window.
+Copy `deploy/payment-gateway.caddy` to a directory readable by Caddy and import it inside the existing `drshirmardi.com` site block. The snippet points to the Gateway's HTTP address and pauses checkout POSTs by default.
 
 ```bash
-export PAYMENT_GATEWAY_UPSTREAM="http://87.248.156.103:38473"
-export PAYMENT_GATEWAY_PAUSE_STARTS=true
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile &&
-  caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+  systemctl reload caddy
 test "$(curl -sS -o /dev/null -w '%{http_code}' https://drshirmardi.com/pay/api/v1/payments)" = 404
 ```
 
-For containerized Caddy, place the snippet on its existing configuration mount and pass both environment values through the Caddy deployment. Run validation and reload in that container against its active config path.
+For containerized Caddy, place the snippet on its existing configuration mount, import it in the active site block, and validate/reload using that container's config path.
 
 ## Verify the live gateway
 
@@ -59,7 +57,7 @@ From Production, check the direct upstream health endpoint:
 curl -fsS http://87.248.156.103:38473/healthz
 ```
 
-Keep `PAYMENT_GATEWAY_PAUSE_STARTS=true` except during the owner-approved test window. Create one approved payment from the Production host over the restricted HTTP route, then temporarily set the Caddy value to `false` and reload Caddy before opening the checkout URL. The returned checkout URL uses public HTTPS through Production Caddy. Save the reference and resulting payment ID, then verify Sadad's callback, server-side Verify and final status. Set the pause back to `true` immediately after the test.
+Checkout POSTs are paused by the imported Caddy snippet. Create one approved payment from the Production host over the restricted HTTP route. During the owner-approved test window, remove `respond @payment_start_paused 503` from the snippet and reload Caddy before opening the checkout URL. The URL uses public HTTPS through Production Caddy. Save the reference and resulting payment ID, then verify Sadad's callback, server-side Verify and final status. Restore the pause line and reload Caddy immediately after the test.
 
 ```bash
 set +x

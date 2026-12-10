@@ -2,12 +2,11 @@
 @payment_start_paused {
 	method POST
 	path /pay/checkout/*
-	expression `"{$PAYMENT_GATEWAY_PAUSE_STARTS:true}" != "false"`
 }
 skip_log @payment_browser
 handle @payment_browser {
 	respond @payment_start_paused 503
-	reverse_proxy {$PAYMENT_GATEWAY_UPSTREAM}
+	reverse_proxy http://87.248.156.103:38473
 }
 
 @payment_private {
