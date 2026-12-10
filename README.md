@@ -86,3 +86,16 @@ Run `docker compose exec gateway /gateway backup /data/payments-snapshot.sqlite`
 For a restore rehearsal, use an isolated copy with gateway traffic and external notifications blocked. Check the snapshot with SQLite's `PRAGMA integrity_check`. For a live restore, pause traffic and stop the gateway, save the existing volume, and load the snapshot into a fresh volume as `/data/payments.sqlite` with gateway UID/GID ownership. Before resuming, reconcile transactions newer than the snapshot against Sadad and the products, account for webhook redelivery, and set the order number floor above all issued IDs. Restore the matching client configuration and merchant credentials from their protected backup.
 
 `go test ./...` covers the local payment flow, verification, persistence and notification retry without live credentials.
+
+## CI image and first server install
+
+`.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmradi/payment-gateway`. The Actions run summary prints the image digest. Use the full `ghcr.io/drshirmradi/payment-gateway@sha256:...` reference on every server so they pull the same immutable image. The moving `main` tag is for convenience only.
+
+Before installing on the original server, restrict provider-firewall TCP `8080` to Production `62.3.41.75/32`. Copy the additive installer and run it interactively:
+
+```bash
+scp deploy/install.sh root@87.248.156.103:/root/payment-gateway-install.sh
+ssh -t root@87.248.156.103 'bash /root/payment-gateway-install.sh'
+```
+
+It asks for the image digest, bind IP, public site origin and firewall confirmation. For a private GHCR package it asks for a username and hidden `read:packages` token; for a public package it pulls without a token. It creates a random pilot API key, installs in mock mode, checks `/healthz`, and prints that temporary key once. It does not collect Sadad credentials or run real payments. It creates its own `installer.compose.yml` and stops if its config or data paths already exist; it does not overwrite or delete an existing installation. Keep direct HTTP limited to the health check until upstream TLS is configured.
