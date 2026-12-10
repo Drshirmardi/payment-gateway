@@ -68,9 +68,19 @@ read -r -p 'Is the firewall restriction in place and do you accept this setup? [
 [[ $confirm == y || $confirm == yes ]] || die 'Installation stopped.'
 
 read_sadad_id() {
-  local label=$1 value
+  local LC_ALL=C.UTF-8 label=$1 value digit
+  local persian='۰۱۲۳۴۵۶۷۸۹' arabic='٠١٢٣٤٥٦٧٨٩'
   while true; do
     read -r -p "Sadad $label ID: " value || return 1
+    # Strip invisible direction and paste marks while preserving all digits.
+    value=${value//[$'\u061c\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff']/}
+    value=${value//$'\u00a0'/ }
+    value=${value#"${value%%[![:space:]]*}"}
+    value=${value%"${value##*[![:space:]]}"}
+    for digit in {0..9}; do
+      value=${value//"${persian:digit:1}"/$digit}
+      value=${value//"${arabic:digit:1}"/$digit}
+    done
     if [[ $value =~ ^[0-9]{1,32}$ && $value =~ [1-9] ]]; then
       printf '%s' "$value"
       return
@@ -78,6 +88,45 @@ read_sadad_id() {
     printf 'Enter 1 to 32 digits, with at least one nonzero digit. Keep any leading zeros.\n' >&2
   done
 }
+
+image_source=${GATEWAY_LOCAL_IMAGE:-"$IMAGE_NAME:main"}
+if [[ -n ${GATEWAY_LOCAL_IMAGE:-} && -n ${GATEWAY_IMAGE_DIGEST:-} ]]; then
+  die 'Set either GATEWAY_LOCAL_IMAGE or GATEWAY_IMAGE_DIGEST.'
+fi
+if [[ -n ${GATEWAY_IMAGE_DIGEST:-} ]]; then
+  [[ $GATEWAY_IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || die 'GATEWAY_IMAGE_DIGEST must be a sha256 digest.'
+  image_source="$IMAGE_NAME@$GATEWAY_IMAGE_DIGEST"
+fi
+
+if [[ -n ${GATEWAY_LOCAL_IMAGE:-} ]]; then
+  [[ $image_source =~ ^sha256:[0-9a-f]{64}$ ]] || die 'GATEWAY_LOCAL_IMAGE must be a Docker image ID (sha256:...).'
+  docker image inspect "$image_source" >/dev/null || die 'Load the CI image with docker load before running the installer.'
+  image_ref=$image_source
+else
+  printf 'Pulling %s\n' "$image_source"
+  if ! docker pull "$image_source"; then
+    printf 'GHCR pull failed. For a private package, enter a GitHub account with package access and a classic token with read:packages.\n'
+    read -r -p 'GitHub username (Enter to stop): ' gh_user
+    [[ -n $gh_user ]] || die 'Installation stopped. See the README for installation from a preloaded image.'
+    read -r -s -p 'GitHub classic token (hidden): ' gh_token
+    printf '\n'
+    [[ -n $gh_token ]] || die 'The token cannot be empty.'
+
+    docker_config=$(mktemp -d /tmp/payment-gateway-docker.XXXXXX)
+    if ! printf '%s' "$gh_token" | docker --config "$docker_config" login ghcr.io --username "$gh_user" --password-stdin >/dev/null; then
+      unset gh_token
+      die 'GHCR login failed.'
+    fi
+    unset gh_token
+    docker --config "$docker_config" pull "$image_source" || die 'GHCR pull failed. Check package access or use a preloaded image.'
+  fi
+  image_ref=$image_source
+  if [[ $image_source == "$IMAGE_NAME:main" ]]; then
+    repo_digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_source") || die 'Could not inspect the downloaded image.'
+    image_ref=$(printf '%s\n' "$repo_digests" | awk -v prefix="$IMAGE_NAME@sha256:" 'index($0, prefix)==1 {print; exit}')
+    [[ ${image_ref#"$IMAGE_NAME@"} =~ ^sha256:[0-9a-f]{64}$ ]] || die 'Could not resolve the downloaded image digest.'
+  fi
+fi
 
 sadad_merchant_id=$(read_sadad_id merchant) || die 'Merchant ID is required.'
 sadad_terminal_id=$(read_sadad_id terminal) || die 'Terminal ID is required.'
@@ -87,37 +136,6 @@ while true; do
   [[ $sadad_terminal_key =~ ^[A-Za-z0-9+/]{32}$ ]] && break
   printf 'Enter the 32-character Base64 key provided by Sadad.\n' >&2
 done
-
-image_source="$IMAGE_NAME:main"
-if [[ -n ${GATEWAY_IMAGE_DIGEST:-} ]]; then
-  [[ $GATEWAY_IMAGE_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]] || die 'GATEWAY_IMAGE_DIGEST must be a sha256 digest.'
-  image_source="$IMAGE_NAME@$GATEWAY_IMAGE_DIGEST"
-fi
-
-docker_config=$(mktemp -d /tmp/payment-gateway-docker.XXXXXX)
-export DOCKER_CONFIG="$docker_config"
-printf 'Pulling %s\n' "$image_source"
-if ! docker pull "$image_source"; then
-  printf 'The image could not be pulled anonymously. A read:packages token is required for a private package.\n'
-  read -r -p 'GitHub username: ' gh_user
-  [[ -n $gh_user ]] || die 'GitHub username cannot be empty.'
-  read -r -s -p 'GitHub token with read:packages access: ' gh_token
-  printf '\n'
-  [[ -n $gh_token ]] || die 'The token cannot be empty.'
-  if ! printf '%s' "$gh_token" | docker login ghcr.io --username "$gh_user" --password-stdin >/dev/null; then
-    unset gh_token
-    die 'GHCR login failed.'
-  fi
-  unset gh_token
-  docker pull "$image_source" || die 'Pulling the image from GHCR failed.'
-fi
-docker logout ghcr.io >/dev/null 2>&1 || true
-image_ref=$image_source
-if [[ $image_source == "$IMAGE_NAME:main" ]]; then
-  repo_digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image_source") || die 'Could not inspect the downloaded image.'
-  image_ref=$(printf '%s\n' "$repo_digests" | awk -v prefix="$IMAGE_NAME@sha256:" 'index($0, prefix)==1 {print; exit}')
-  [[ ${image_ref#"$IMAGE_NAME@"} =~ ^sha256:[0-9a-f]{64}$ ]] || die 'Could not resolve the downloaded image digest.'
-fi
 
 api_key=$(openssl rand -hex 32)
 clients_json=$(printf '{"pilot":{"apiKey":"%s","returnUrl":"","webhookUrl":"","webhookSecret":""}}' "$api_key")
@@ -149,7 +167,7 @@ cat > "$COMPOSE_FILE" <<'YAML'
 name: payment-gateway
 services:
   gateway:
-    image: ${GATEWAY_IMAGE:?set the image digest}
+    image: ${GATEWAY_IMAGE:?set the image reference}
     env_file:
       - ${GATEWAY_ENV_FILE:?set the runtime env file}
     environment:

@@ -100,4 +100,23 @@ Before installing on the original server, restrict TCP `38473` to Production `62
 curl -fsSLo /root/payment-gateway-install.sh https://raw.githubusercontent.com/Drshirmardi/payment-gateway/main/deploy/install.sh && chmod 700 /root/payment-gateway-install.sh && bash /root/payment-gateway-install.sh
 ```
 
-Review the displayed settings, confirm with `y`, then enter the merchant ID, terminal ID and hidden terminal key. Enter each ID exactly as Sadad issued it, including leading zeros. The installer checks `/healthz` and prints a generated pilot API key. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist. For a private GHCR package, use a GitHub username and a token with `read:packages` when prompted.
+Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints a generated pilot API key. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist.
+
+If GHCR requires authentication, use a GitHub username with access to the package and a classic personal access token with `read:packages`. Repository and package visibility are set separately.
+
+### Install from a preloaded CI image
+
+On a Docker machine that already has the CI image, save and copy it to the original server:
+
+```powershell
+docker save -o payment-gateway-image.tar ghcr.io/drshirmardi/payment-gateway:main
+scp .\payment-gateway-image.tar root@87.248.156.103:/root/
+```
+
+On the original server, load the image and run the downloaded installer with its local image ID:
+
+```bash
+docker load -i /root/payment-gateway-image.tar &&
+  image_id=$(docker image inspect --format '{{.Id}}' ghcr.io/drshirmardi/payment-gateway:main) &&
+  GATEWAY_LOCAL_IMAGE="$image_id" bash /root/payment-gateway-install.sh
+```
