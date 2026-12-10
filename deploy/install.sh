@@ -47,13 +47,18 @@ if [[ -e "$DATA_DIR" || -L "$DATA_DIR" ]]; then
 fi
 [[ ! -e "$ENV_DIR" || -d "$ENV_DIR" ]] || die "$ENV_DIR exists and is not a directory."
 
-printf 'This installer sets up Payment Gateway in mock mode only. Do not enter Sadad credentials.\n'
-printf 'In the server firewall, allow TCP %s only from the Production server IP.\n' "$DEFAULT_PUBLIC_PORT"
+printf 'This installer sets up Payment Gateway in LIVE Sadad mode over plain HTTP.\n'
+printf 'Keep TCP %s restricted to the Production server IP in both provider and host firewalls.\n' "$DEFAULT_PUBLIC_PORT"
+printf 'HTTP does not encrypt traffic between the two servers. Do not use this setup on an untrusted network.\n'
 read -r -p "Production server IP [${DEFAULT_PRODUCTION_IP}]: " production_ip
 production_ip=${production_ip:-$DEFAULT_PRODUCTION_IP}
 [[ $production_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Production server IP is invalid.'
 read -r -p 'Are both provider and host firewalls restricted to this source IP and port? Type yes to continue: ' firewall_confirm
 [[ $firewall_confirm == yes ]] || die 'Restrict both firewall rules, then run this installer again.'
+read -r -p 'Do you trust every rootful Docker administrator on this host with Sadad credentials? Type TRUST to continue: ' docker_trust
+[[ $docker_trust == TRUST ]] || die 'Do not install live credentials until Docker administrator access is reviewed.'
+read -r -p 'Do you accept unencrypted HTTP between the Gateway and Production? Type ACCEPT_HTTP to continue: ' http_confirm
+[[ $http_confirm == ACCEPT_HTTP ]] || die 'HTTP was not accepted. Installation stopped.'
 
 read -r -p "Gateway bind IP [${DEFAULT_BIND_IP}]: " bind_ip
 bind_ip=${bind_ip:-$DEFAULT_BIND_IP}
@@ -67,6 +72,22 @@ public_origin=${public_origin:-$DEFAULT_ORIGIN}
 read -r -p "External Gateway port [${DEFAULT_PUBLIC_PORT}]: " public_port
 public_port=${public_port:-$DEFAULT_PUBLIC_PORT}
 [[ $public_port =~ ^[0-9]{1,5}$ ]] && (( 10#$public_port >= 1024 && 10#$public_port <= 65535 )) || die 'The external port must be a number from 1024 to 65535.'
+
+read -r -p 'First Sadad order ID (must exceed every ID already used on this terminal): ' first_order_id
+[[ $first_order_id =~ ^[1-9][0-9]{0,18}$ ]] || die 'The first order ID must be a positive integer.'
+(( ${#first_order_id} < 19 )) || [[ $first_order_id < 9223372036854775807 ]] || die 'The first order ID exceeds the supported range.'
+read -r -p 'Are old issuers paused, all old attempts reconciled, and is this ID above every issued ID? Type yes to continue: ' order_confirm
+[[ $order_confirm == yes ]] || die 'Reconcile the old terminal records and choose a safe order ID before installation.'
+
+read -r -p 'Sadad merchant ID: ' sadad_merchant_id
+[[ $sadad_merchant_id =~ ^[1-9][0-9]{0,31}$ ]] || die 'The Sadad merchant ID is invalid.'
+read -r -p 'Sadad terminal ID: ' sadad_terminal_id
+[[ $sadad_terminal_id =~ ^[1-9][0-9]{0,31}$ ]] || die 'The Sadad terminal ID is invalid.'
+read -r -s -p 'Sadad terminal key (Base64, 24 decoded bytes): ' sadad_terminal_key
+printf '\n'
+[[ $sadad_terminal_key =~ ^[A-Za-z0-9+/]{32}$ ]] || die 'The Sadad terminal key must be Base64 encoded.'
+terminal_key_bytes=$(printf '%s' "$sadad_terminal_key" | openssl base64 -d -A 2>/dev/null | wc -c | tr -d '[:space:]') || die 'The Sadad terminal key is invalid.'
+[[ $terminal_key_bytes == 24 ]] || die 'The Sadad terminal key must decode to 24 bytes.'
 
 read -r -p 'GitHub Actions image digest (sha256:...): ' image_digest
 [[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 'The digest must use sha256 and contain 64 hexadecimal characters.'
@@ -102,16 +123,17 @@ install -d -o 65532 -g 65532 -m 0700 "$DATA_DIR"
   printf 'GATEWAY_ENV_FILE=%s\n' "$ENV_FILE"
   printf 'GATEWAY_BIND_IP=%s\n' "$bind_ip"
   printf 'GATEWAY_PUBLIC_PORT=%s\n' "$public_port"
-  printf 'GATEWAY_FIRST_ORDER_ID=1\n'
+  printf 'GATEWAY_FIRST_ORDER_ID=%s\n' "$first_order_id"
   printf 'GATEWAY_IMAGE=%s\n' "$image_ref"
-  printf 'GATEWAY_MODE=mock\n'
+  printf 'GATEWAY_MODE=live\n'
   printf 'GATEWAY_PUBLIC_ORIGIN=%s\n' "$public_origin"
   printf 'GATEWAY_CLIENTS_JSON=%s\n' "$clients_json"
-  printf 'GATEWAY_SADAD_MERCHANT_ID=\n'
-  printf 'GATEWAY_SADAD_TERMINAL_ID=\n'
-  printf 'GATEWAY_SADAD_TERMINAL_KEY=\n'
+  printf 'GATEWAY_SADAD_MERCHANT_ID=%s\n' "$sadad_merchant_id"
+  printf 'GATEWAY_SADAD_TERMINAL_ID=%s\n' "$sadad_terminal_id"
+  printf 'GATEWAY_SADAD_TERMINAL_KEY=%s\n' "$sadad_terminal_key"
 } > "$ENV_FILE"
 chmod 0600 "$ENV_FILE"
+unset sadad_terminal_key
 
 cat > "$COMPOSE_FILE" <<'YAML'
 name: payment-gateway
@@ -161,10 +183,12 @@ if [[ $healthy != true ]]; then
   die 'The service did not become healthy. Review the logs above. No data or configuration was removed.'
 fi
 
-printf '\nGateway installed in mock mode.\n'
+printf '\nGateway installed in LIVE Sadad mode over plain HTTP.\n'
 printf 'Local health check: http://127.0.0.1:%s/healthz\n' "$public_port"
 printf 'Production health check: http://%s:%s/healthz\n' "$bind_ip" "$public_port"
 printf 'Pinned image: %s\n' "$image_ref"
 printf 'Pilot API key (shown only once): %s\n' "$api_key"
-printf 'No live Sadad credentials were configured. Real payments are disabled.\n'
+printf 'Sadad credentials were written to the protected environment file.\n'
+printf 'Payment starts only after the Production Caddy route is configured and the owner sends a payment request.\n'
+printf 'The HTTP connection is not encrypted. Keep the source IP firewall restriction in place.\n'
 printf 'Environment file: %s (mode 0600)\n' "$ENV_FILE"

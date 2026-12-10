@@ -16,18 +16,16 @@ docker ps --format '{{.Names}} {{.Ports}}'
 wg show interfaces 2>/dev/null || true
 ```
 
-The current host gives `mushroom-deploy` and `mushroom-prod` rootful Docker access. Those accounts can read host files through a separate container, so treat the `.env` credentials as visible to them unless they are trusted with the Sadad keys or their rootful host access is removed. Rootless Docker separates the Gateway lifecycle but does not hide host files from those accounts. Verify the gateway egress IP from the running container before using live mode.
+The current host gives `mushroom-deploy` and `mushroom-prod` rootful Docker access. Those accounts can read host files through a separate container, including the live `payment.env`; the installer requires explicit confirmation that they are trusted with the Sadad keys. Rootless Docker would separate the Gateway lifecycle but would not hide host files from those accounts.
 
-On an amd64 host, copy the tested image archive and the release source bundle to the original host. Use the SHA-256 printed for the image archive to check the copy before loading it.
+The installer pulls the exact GHCR image digest built by CI. Run it on the original host after restricting inbound TCP 38473 to Production IP `62.3.41.75` in both the VPS provider firewall and host firewall:
 
 ```bash
-cd /root
-sha256sum payment-gateway-v0.1.0-rc.1-linux-amd64.tar.gz
-docker load -i payment-gateway-v0.1.0-rc.1-linux-amd64.tar.gz
-docker image inspect payment-gateway:rc-verify --format '{{.Id}}'
+scp deploy/install.sh root@87.248.156.103:/root/payment-gateway-install.sh
+ssh -t root@87.248.156.103 'bash /root/payment-gateway-install.sh'
 ```
 
-Use the tested local image tag `payment-gateway:rc-verify` as `GATEWAY_IMAGE`, and verify it resolves to the recorded image ID before launch. The startup disables builds and pulls. Extract the source bundle into `/opt/payment-gateway` to obtain the Compose files.
+The installer requires a pinned `sha256` image digest, live Sadad credentials, an order ID above all previous IDs used on the terminal, the firewall restriction, and explicit acceptance of plain HTTP and current Docker access. It writes `/etc/payment-gateway/payment.env` with mode `0600`, creates a fresh database directory, starts the service in `live` mode and prints the generated pilot API key once. It stops rather than overwrite existing app or data paths.
 
 ## Production host
 
@@ -39,12 +37,12 @@ command -v docker >/dev/null && docker ps --format '{{.Names}} {{.Ports}}'
 wg show interfaces 2>/dev/null || true
 ```
 
-For the first connectivity rehearsal, bind external port `38473` to `87.248.156.103` and allow only source `62.3.41.75/32` to reach TCP 38473 in both the VPS provider firewall and host firewall. Keep the test to `GET /healthz`; do not send payment requests or bank callbacks over this plain HTTP link. Do not import the payment Caddy routes for live use until upstream TLS is enabled and verified.
+Bind external port `38473` to `87.248.156.103` and allow only source `62.3.41.75/32` to reach TCP 38473 in both the VPS provider firewall and host firewall. This temporary route is plain HTTP and exposes API keys, checkout data and callbacks to anyone able to observe that network path. Keep the source restriction in place and use the route only for the approved live test window. Public browser and Sadad traffic still uses the existing HTTPS site at `drshirmardi.com`.
 
-After upstream TLS is configured, copy `deploy/payment-gateway.caddy` to a directory readable by Caddy and import it inside the existing `drshirmardi.com` site block. Use the same environment values for config validation, reload and subsequent Caddy restarts. On a host installation using the standard Caddyfile, set `PAYMENT_GATEWAY_UPSTREAM` to the verified HTTPS upstream and keep new payment starts paused.
+Copy `deploy/payment-gateway.caddy` to a directory readable by Caddy and import it inside the existing `drshirmardi.com` site block. For this temporary setup, set `PAYMENT_GATEWAY_UPSTREAM` to the HTTP Gateway address and keep new payment starts paused until the test window.
 
 ```bash
-export PAYMENT_GATEWAY_UPSTREAM="${PAYMENT_GATEWAY_TLS_UPSTREAM:?set the verified HTTPS upstream}"
+export PAYMENT_GATEWAY_UPSTREAM="http://87.248.156.103:38473"
 export PAYMENT_GATEWAY_PAUSE_STARTS=true
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile &&
   caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
@@ -53,46 +51,15 @@ test "$(curl -sS -o /dev/null -w '%{http_code}' https://drshirmardi.com/pay/api/
 
 For containerized Caddy, place the snippet on its existing configuration mount and pass both environment values through the Caddy deployment. Run validation and reload in that container against its active config path.
 
-## Start the gateway in mock mode first
+## Verify the live gateway
 
-Complete the [terminal cutover checks](../README.md#production-cutover) first. On the original host, prepare the config and data directories.
-
-```bash
-install -d -o root -g root -m 0750 /etc/payment-gateway
-install -d -o 65532 -g 65532 -m 0700 /var/lib/payment-gateway/sqlite
-install -o root -g root -m 0600 /dev/null /etc/payment-gateway/payment.env
-```
-
-Fill `/etc/payment-gateway/payment.env` with the values from `.env.example`. Use a temporary pilot API key with no webhook receiver. Keep the Sadad fields empty during the mock connectivity rehearsal. Add them only after upstream TLS and the account-access decision are complete.
-
-```dotenv
-GATEWAY_ENV_FILE=/etc/payment-gateway/payment.env
-GATEWAY_BIND_IP=87.248.156.103
-GATEWAY_PUBLIC_PORT=38473
-GATEWAY_FIRST_ORDER_ID=1
-GATEWAY_IMAGE=payment-gateway:rc-verify
-GATEWAY_MODE=mock
-GATEWAY_PUBLIC_ORIGIN=https://drshirmardi.com
-GATEWAY_CLIENTS_JSON={"pilot":{"apiKey":"REPLACE_WITH_RANDOM_32_PLUS_CHAR_KEY","returnUrl":"","webhookUrl":"","webhookSecret":""}}
-GATEWAY_SADAD_MERCHANT_ID=
-GATEWAY_SADAD_TERMINAL_ID=
-GATEWAY_SADAD_TERMINAL_KEY=
-```
-
-```bash
-cd /opt/payment-gateway
-dc=(docker compose --env-file /etc/payment-gateway/payment.env -f compose.yml -f compose.live.yml)
-"${dc[@]}" config --quiet && "${dc[@]}" up -d --no-build --pull never
-"${dc[@]}" ps
-```
-
-From Production, check the direct upstream health endpoint. This is a health-only HTTP check; payment traffic remains disabled until TLS is set up.
+From Production, check the direct upstream health endpoint:
 
 ```bash
 curl -fsS http://87.248.156.103:38473/healthz
 ```
 
-Do not enable payments over plain HTTP. After upstream TLS, Sadad approval and the order floor are verified, set `GATEWAY_MODE=live`, add the Sadad values to `payment.env`, re-create the container, then enable new starts only for the owner-approved test window. Use the private API request below with the approved amount in rial. Save the reference and resulting payment ID. Open the returned checkout URL privately to complete the payment.
+Keep `PAYMENT_GATEWAY_PAUSE_STARTS=true` except during the owner-approved test window. Create one approved payment from the Production host over the restricted HTTP route, then temporarily set the Caddy value to `false` and reload Caddy before opening the checkout URL. The returned checkout URL uses public HTTPS through Production Caddy. Save the reference and resulting payment ID, then verify Sadad's callback, server-side Verify and final status. Set the pause back to `true` immediately after the test.
 
 ```bash
 set +x
@@ -102,7 +69,7 @@ read -r -p 'Approved amount in rial: ' gateway_pilot_amount
 if [[ "$gateway_pilot_amount" =~ ^[1-9][0-9]{0,15}$ ]]; then
   gateway_pilot_reference="${gateway_pilot_reference:-pilot-$(date -u +%Y%m%dT%H%M%SZ)}"
   gateway_pilot_payload=$(printf '{"reference":"%s","amount":%s,"description":"Sadad acceptance payment"}' "$gateway_pilot_reference" "$gateway_pilot_amount")
-  curl -fsS --config - --json "$gateway_pilot_payload" "${PAYMENT_GATEWAY_TLS_UPSTREAM:?set the verified HTTPS upstream}/pay/api/v1/payments" <<EOF
+  curl -fsS --config - --json "$gateway_pilot_payload" "http://87.248.156.103:38473/pay/api/v1/payments" <<EOF
 header = "Authorization: Bearer $gateway_pilot_key"
 EOF
   printf '\n'
@@ -113,11 +80,11 @@ Use the same reference for any retry of this API call. After the browser returns
 
 ```bash
 read -r -p 'Pilot payment ID: ' gateway_pilot_payment_id
-curl -fsS --config - "${PAYMENT_GATEWAY_TLS_UPSTREAM:?set the verified HTTPS upstream}/pay/api/v1/payments/${gateway_pilot_payment_id:?}" <<EOF
+curl -fsS --config - "http://87.248.156.103:38473/pay/api/v1/payments/${gateway_pilot_payment_id:?}" <<EOF
 header = "Authorization: Bearer $gateway_pilot_key"
 EOF
 printf '\n'
 unset gateway_pilot_key
 ```
 
-Pause new starts again after the test and keep the result and Callback reachable for any pending transaction.
+Pause new starts again after the test and keep the result and Callback reachable for any pending transaction. Move to upstream TLS before widening access or treating this as the stable production setup.
