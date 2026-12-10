@@ -36,13 +36,21 @@ func run() error {
 		return errors.New("set GATEWAY_FIRST_ORDER_ID to a positive integer")
 	}
 
-	data, err := os.ReadFile(os.Getenv("GATEWAY_CLIENTS_FILE"))
-	if err != nil {
-		return fmt.Errorf("read clients file: %w", err)
+	clientConfig := os.Getenv("GATEWAY_CLIENTS_JSON")
+	if clientConfig == "" {
+		path := os.Getenv("GATEWAY_CLIENTS_FILE")
+		if path == "" {
+			return errors.New("set GATEWAY_CLIENTS_JSON or GATEWAY_CLIENTS_FILE")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read clients file: %w", err)
+		}
+		clientConfig = string(data)
 	}
 	var clients map[string]gateway.Client
-	if err := json.Unmarshal(data, &clients); err != nil {
-		return errors.New("invalid clients file JSON")
+	if err := json.Unmarshal([]byte(clientConfig), &clients); err != nil {
+		return errors.New("invalid GATEWAY_CLIENTS_JSON")
 	}
 
 	config := gateway.Config{
@@ -50,25 +58,9 @@ func run() error {
 		FirstOrderID: firstOrderID, Clients: clients,
 	}
 	if mode == "live" {
-		path := os.Getenv("GATEWAY_SADAD_CREDENTIALS_FILE")
-		if path == "" {
-			return errors.New("set GATEWAY_SADAD_CREDENTIALS_FILE in live mode")
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("read Sadad credentials file: %w", err)
-		}
-		var credentials struct {
-			MerchantID  string `json:"merchantId"`
-			TerminalID  string `json:"terminalId"`
-			TerminalKey string `json:"terminalKey"`
-		}
-		if err := json.Unmarshal(data, &credentials); err != nil {
-			return errors.New("invalid Sadad credentials file JSON")
-		}
-		config.MerchantID = credentials.MerchantID
-		config.TerminalID = credentials.TerminalID
-		config.TerminalKey = credentials.TerminalKey
+		config.MerchantID = os.Getenv("GATEWAY_SADAD_MERCHANT_ID")
+		config.TerminalID = os.Getenv("GATEWAY_SADAD_TERMINAL_ID")
+		config.TerminalKey = os.Getenv("GATEWAY_SADAD_TERMINAL_KEY")
 	}
 	g, err := gateway.Open(ctx, config)
 	if err != nil {

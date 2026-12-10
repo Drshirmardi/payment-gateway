@@ -1,20 +1,9 @@
 services:
   gateway:
     image: ${GATEWAY_IMAGE:?set the verified image digest}
-    environment:
-      GATEWAY_MODE: live
-      GATEWAY_PUBLIC_ORIGIN: https://drshirmardi.com
-      GATEWAY_FIRST_ORDER_ID: ${GATEWAY_FIRST_ORDER_ID:?set the approved first bank order ID}
-      GATEWAY_SADAD_CREDENTIALS_FILE: /run/secrets/sadad_credentials
     volumes:
       - type: bind
         source: ${GATEWAY_DATA_DIR:-/var/lib/payment-gateway/sqlite}
         target: /data
         bind:
           create_host_path: false
-    secrets:
-      - sadad_credentials
-
-secrets:
-  sadad_credentials:
-    file: ${GATEWAY_SADAD_SOURCE:-/etc/payment-gateway/sadad.json}

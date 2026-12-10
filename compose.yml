@@ -3,19 +3,15 @@ name: payment-gateway
 services:
   gateway:
     build: .
+    env_file:
+      - ${GATEWAY_ENV_FILE:-.env}
     environment:
-      GATEWAY_MODE: ${GATEWAY_MODE:-mock}
-      GATEWAY_PUBLIC_ORIGIN: ${GATEWAY_PUBLIC_ORIGIN:-http://127.0.0.1:8080}
-      GATEWAY_FIRST_ORDER_ID: ${GATEWAY_FIRST_ORDER_ID:-}
       GATEWAY_LISTEN: ":8080"
       GATEWAY_DB_PATH: /data/payments.sqlite
-      GATEWAY_CLIENTS_FILE: /run/secrets/gateway_clients
     ports:
       - "${GATEWAY_BIND_IP:-127.0.0.1}:8080:8080"
     volumes:
       - payments:/data
-    secrets:
-      - gateway_clients
     init: true
     read_only: true
     cap_drop: [ALL]
@@ -24,10 +20,6 @@ services:
     mem_limit: 256m
     restart: unless-stopped
     stop_grace_period: 25s
-
-secrets:
-  gateway_clients:
-    file: ${GATEWAY_CLIENTS_SOURCE:-./clients.json}
 
 volumes:
   payments:
