@@ -1,13 +1,13 @@
 {
   "mushroom": {
     "apiKey": "",
-    "returnUrl": "",
+    "returnUrl": "https://drshirmardi.com",
     "webhookUrl": "",
     "webhookSecret": ""
   },
   "mana": {
     "apiKey": "",
-    "returnUrl": "",
+    "returnUrl": "https://mana.example.com",
     "webhookUrl": "",
     "webhookSecret": ""
   }

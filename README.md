@@ -4,9 +4,9 @@ A Go service for Sadad payments. Mushroom and Mana own prices, product orders, u
 
 ## Run locally
 
-Copy `.env.example` to `.env` and replace the pilot API key with a random value of at least 32 characters. `GATEWAY_CLIENTS_JSON` contains the client map as one JSON value; it can contain multiple named clients. If a webhook URL is configured, generate a separate signing secret. For a test with no receiver, leave both webhook settings empty. `.env` is ignored by Git and must stay outside public web directories.
+Copy `.env.example` to `.env` and replace the pilot API key with a random value of at least 32 characters. `GATEWAY_CLIENTS_JSON` contains the client map as one JSON value; it can contain multiple named clients, each with a separate API key and HTTPS return URL. A create-payment request may select a path and add bounded query parameters on that client's configured origin. When the request omits `returnUrl`, the result page uses the client's configured default. The original installer's `pilot` client falls back to the Gateway public origin if its return URL is empty and the origin uses HTTPS. The installer accepts `GATEWAY_CLIENT_NAME` and `GATEWAY_CLIENT_RETURN_ORIGIN` for fresh installations. If a webhook URL is configured, generate a separate signing secret. For a test with no receiver, leave both webhook settings empty. `.env` is ignored by Git and must stay outside public web directories.
 
-Run `docker compose --env-file .env up --build`. The Compose service also loads `.env` into the container. The default binds to loopback and opens a simulated checkout at `http://127.0.0.1:38473`. Mock mode has an explicit simulation button and cannot contact Sadad. For a direct Go run, export the same settings and set `GATEWAY_DB_PATH=payments.sqlite`. Start it with `go run ./cmd/gateway`. Build and test with Go 1.26 or newer. The container uses Go 1.27.5.
+Run `docker compose --env-file .env up --build`. The Compose service also loads `.env` into the container. The default binds to loopback and opens a simulated checkout at `http://127.0.0.1:38473`. The spinner submits the checkout automatically. In mock mode the browser completes the simulated payment without contacting Sadad. For a direct Go run, export the same settings and set `GATEWAY_DB_PATH=payments.sqlite`. Start it with `go run ./cmd/gateway`. Build and test with Go 1.26 or newer. The container uses Go 1.27.5.
 
 ## Client API
 
@@ -28,10 +28,10 @@ POST /pay/api/v1/payments
 Authorization: Bearer <client API key>
 Content-Type: application/json
 
-{"reference":"order-82","amount":2000000,"description":"خرید ارزیابی مزاج"}
+{"reference":"order-82","amount":2000000,"description":"خرید ارزیابی مزاج","returnUrl":"https://app.example.com/payment/complete?order=82"}
 ```
 
-The status is `201` on creation and `200` on an exact retry. Reusing the same client reference with a different amount or description returns `409`. Each product assigns a stable, opaque reference before calling the gateway. The product backend supplies a whole amount in **IRR**, from 1 to 9,007,199,254,740,991. Keep personal information out of references and payment descriptions.
+The status is `201` on creation and `200` on an idempotent retry. Reusing the same client reference with a different amount or description returns `409`. A retry may add the first explicit return URL to an existing payment. A retry that omits the URL reuses the saved destination, while a different explicit URL returns `409` once a destination is saved. Each product assigns a stable, opaque reference before calling the gateway. The product backend supplies a whole amount in **IRR**, from 1 to 9,007,199,254,740,991. Keep personal information out of references and payment descriptions.
 
 The response contains `paymentId`, `reference`, `amount`, `currency`, `status` and `checkoutUrl`. The status response may also include `bankReference` and `providerResultCode`. Use the checkout URL to navigate the user and treat it as a bearer link. Keep it out of analytics, log exports and messages to third parties.
 

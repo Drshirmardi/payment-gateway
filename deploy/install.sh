@@ -13,6 +13,8 @@ readonly bind_ip=${GATEWAY_BIND_IP:-87.248.156.103}
 readonly production_ip=${GATEWAY_PRODUCTION_IP:-62.3.41.75}
 readonly public_origin=${GATEWAY_PUBLIC_ORIGIN:-https://drshirmardi.com}
 readonly public_port=${GATEWAY_PUBLIC_PORT:-38473}
+readonly client_name=${GATEWAY_CLIENT_NAME:-pilot}
+readonly client_return_origin=${GATEWAY_CLIENT_RETURN_ORIGIN:-$public_origin}
 readonly first_order_id=${GATEWAY_FIRST_ORDER_ID:-}
 
 die() {
@@ -55,6 +57,8 @@ ip -o -4 addr show | awk -v ip="$bind_ip" '{sub(/\/.*/, "", $4); if ($4 == ip) f
 [[ $production_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Production server IP is invalid.'
 [[ $public_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die 'The origin must use HTTPS and must not include a path.'
 [[ $public_port =~ ^[1-9][0-9]{3,4}$ ]] && (( public_port >= 1024 && public_port <= 65535 )) || die 'The external port must be a number from 1024 to 65535.'
+[[ $client_name =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]] || die 'GATEWAY_CLIENT_NAME is invalid.'
+[[ $client_return_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || die 'GATEWAY_CLIENT_RETURN_ORIGIN must be an HTTPS origin without a path, query or fragment.'
 if [[ -n $first_order_id ]]; then
   [[ $first_order_id =~ ^[1-9][0-9]{0,18}$ ]] || die 'GATEWAY_FIRST_ORDER_ID must be a positive integer.'
   (( ${#first_order_id} < 19 )) || [[ $first_order_id < 9223372036854775807 ]] || die 'GATEWAY_FIRST_ORDER_ID exceeds the supported range.'
@@ -62,6 +66,7 @@ fi
 
 printf 'Live Sadad Gateway: http://%s:%s\n' "$bind_ip" "$public_port"
 printf 'Public checkout: %s\n' "$public_origin"
+printf 'Client return origin: %s\n' "$client_return_origin"
 printf 'Allow TCP %s only from %s in the provider and host firewalls.\n' "$public_port" "$production_ip"
 printf 'The upstream uses plain HTTP. Rootful Docker administrators can read live credentials.\n'
 read -r -p 'Is the firewall restriction in place and do you accept this setup? [y/N]: ' confirm
@@ -138,7 +143,7 @@ while true; do
 done
 
 api_key=$(openssl rand -hex 32)
-clients_json=$(printf '{"pilot":{"apiKey":"%s","returnUrl":"","webhookUrl":"","webhookSecret":""}}' "$api_key")
+clients_json=$(printf '{"%s":{"apiKey":"%s","returnUrl":"%s","webhookUrl":"","webhookSecret":""}}' "$client_name" "$api_key" "$client_return_origin")
 
 if [[ ! -d "$ENV_DIR" ]]; then
   install -d -o root -g root -m 0750 "$ENV_DIR"

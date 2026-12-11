@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS payments (
     reference TEXT NOT NULL,
     amount INTEGER NOT NULL CHECK (amount > 0),
     description TEXT NOT NULL,
+    return_url TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK (status IN
         ('PENDING','STARTING','REDIRECT_READY','REQUIRES_RECONCILIATION','PAID','FAILED')),
     bank_token TEXT UNIQUE,
