@@ -28,7 +28,7 @@ POST /pay/api/v1/payments
 Authorization: Bearer <client API key>
 Content-Type: application/json
 
-{"reference":"order-82","amount":2000000,"description":"خرید ارزیابی مزاج","returnUrl":"https://app.example.com/payment/complete?order=82"}
+{"reference":"order-82","amount":2000000,"description":"Ø®Ø±ÛŒØ¯ Ø§Ø±Ø²ÛŒØ§Ø¨ÛŒ Ù…Ø²Ø§Ø¬","returnUrl":"https://app.example.com/payment/complete?order=82"}
 ```
 
 The status is `201` on creation and `200` on an idempotent retry. Reusing the same client reference with a different amount or description returns `409`. A retry may add the first explicit return URL to an existing payment. A retry that omits the URL reuses the saved destination, while a different explicit URL returns `409` once a destination is saved. Each product assigns a stable, opaque reference before calling the gateway. The product backend supplies a whole amount in **IRR**, from 1 to 9,007,199,254,740,991. Keep personal information out of references and payment descriptions.
@@ -90,7 +90,7 @@ For a restore rehearsal, use an isolated copy with gateway traffic and external 
 
 `go test ./...` covers the local payment flow, verification, persistence and notification retry without live credentials.
 
-## CI image and first server install
+## CI image and server installer
 
 `.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmardi/payment-gateway`. The installer pulls `:main` by default and pins the resolved digest in its config. To install a specific CI image on every server, pass its digest with `GATEWAY_IMAGE_DIGEST=sha256:...`.
 
@@ -100,11 +100,24 @@ For a fresh install, run this command as root on the Gateway server:
 curl -fsSLo /root/payment-gateway-install.sh https://raw.githubusercontent.com/Drshirmardi/payment-gateway/main/deploy/install.sh && chmod 700 /root/payment-gateway-install.sh && bash /root/payment-gateway-install.sh
 ```
 
-Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints the generated client API key once. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist.
+Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints the generated client API key once. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and protects existing files and data from being overwritten by a fresh install.
 
 The default publishes only `127.0.0.1:38473`. On the Gateway server, configure the local Caddy HTTPS site to proxy there, then check `https://gateway-api.drshirmardi.com/healthz` from Production. For the temporary direct HTTP setup in the VPS guide, restrict TCP `38473` to `62.3.41.75/32` in both firewalls and explicitly run `GATEWAY_BIND_IP=87.248.156.103 bash /root/payment-gateway-install.sh`.
 
-On an existing installation, take a SQLite backup and update the pinned `GATEWAY_IMAGE` in `payment.env` to the new published digest. Pull it and recreate only the Gateway service with the existing Compose file. Keep the existing SQLite directory, client API keys and Sadad credentials. To finish a TLS cutover, verify that Production uses the HTTPS proxy before removing the old public port mapping.
+### Update or add a client
+
+Download the current installer using the command above. On an existing installation it shows a short menu. You can also choose an action directly:
+
+```bash
+sudo bash /root/payment-gateway-install.sh update
+sudo bash /root/payment-gateway-install.sh add-client
+```
+
+Maintenance uses `python3` on the Gateway server. **Update** pulls the current GHCR image, pins its digest, takes a SQLite backup, and recreates only the Gateway service with the existing Compose file and data. For a specific release, run `sudo GATEWAY_IMAGE_DIGEST=sha256:... bash /root/payment-gateway-install.sh update`. If startup or the health check fails, the installer tries to restore the previous environment and recreate the previous service. It keeps the SQLite backup separately.
+
+**Add client** asks for a unique name, an HTTPS return URL, and an optional HTTPS webhook URL. It keeps the existing clients and saves the generated API key and, when needed, signing secret in a root-only file under `/root`. Copy the values directly into the client's private backend configuration.
+
+For Mana, enter `mana` as the name, `https://www.mana-app.ir/products/teb-soozani/billing/return` as the return URL, and `https://www.mana-app.ir/products/teb-soozani/billing/gateway-webhook` as the webhook URL. If the Gateway API proxy has a source IP allowlist, include the Mana backend's outbound IP.
 
 If GHCR requires authentication, use a GitHub username with access to the package and a classic personal access token with `read:packages`. Repository and package visibility are set separately.
 
