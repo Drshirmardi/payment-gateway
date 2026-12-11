@@ -120,7 +120,9 @@ func TestMockCheckoutAndBackup(t *testing.T) {
 	if result.Code != 200 || !strings.Contains(result.Body.String(), "پرداخت موفق") {
 		t.Fatalf("result page status %d", result.Code)
 	}
-	assertSpinnerPage(t, result)
+	if strings.Contains(result.Body.String(), "<script") {
+		t.Fatal("result should not run automatic requests or redirects")
+	}
 	final := decodePayment(t, request(handler, "GET", createPath+"/"+created.ID, "", "", sampleAPIKey), 200)
 	if final.Status != paid || final.BankReference != "mock-42" {
 		t.Fatalf("unexpected result: %#v", final)
@@ -445,19 +447,26 @@ func TestAmbiguousBankRequestAndProofMismatch(t *testing.T) {
 
 func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 	for _, scenario := range []struct {
-		name, callback, verifyCode, reason string
+		name, callback, verifyCode, wantStatus, reason string
+		wantCancellationPending                        bool
 	}{
-		{"cancelled", "rescode=-1&SwitchResCode=17", "101", "USER_CANCELLED"},
-		{"ordinary failure", "rescode=-1&SwitchResCode=51", "101", "PAYMENT_EXPIRED"},
-		{"paid despite browser cancellation", "rescode=-1&SwitchResCode=17", "100", ""},
-		{"abandoned legacy order", "", "-1", "PAYMENT_EXPIRED"},
+		{"cancelled", "rescode=-1&SwitchResCode=17", "101", failed, "USER_CANCELLED", false},
+		{"cancellation in primary code", "rescode=17", "101", failed, "USER_CANCELLED", false},
+		{"cancel reported but verify is still inconclusive", "rescode=17", "-1", reconciliation, "", true},
+		{"ordinary failure", "rescode=-1&SwitchResCode=51", "101", failed, "PAYMENT_EXPIRED", false},
+		{"ordinary failure with inconclusive verify", "rescode=-1&SwitchResCode=51", "-1", reconciliation, "", false},
+		{"paid despite browser cancellation", "rescode=-1&SwitchResCode=17", "100", paid, "", false},
+		{"abandoned legacy order", "", "-1", failed, "PAYMENT_EXPIRED", false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			var creates, verifies atomic.Int32
 			bankServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasSuffix(r.URL.Path, "/PaymentRequest") {
+					creates.Add(1)
 					io.WriteString(w, `{"ResCode":0,"Token":"test-token"}`)
 					return
 				}
+				verifies.Add(1)
 				io.WriteString(w, `{"ResCode":"`+scenario.verifyCode+`","OrderId":42,"Amount":1250000}`)
 			}))
 			defer bankServer.Close()
@@ -481,9 +490,19 @@ func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 				if res.Code != 303 {
 					t.Fatal(res.Code)
 				}
-				result := request(h, "GET", res.Header().Get("Location"), "", "", "")
-				if strings.Contains(result.Body.String(), "id=\"poll-url\"") || !strings.Contains(result.Body.String(), "id=\"return-url\"") {
-					t.Fatal("terminal result should provide return without polling")
+				resultPath := res.Header().Get("Location")
+				for range 4 {
+					result := request(h, "GET", resultPath, "", "", "")
+					if strings.Contains(result.Body.String(), "<script") || !strings.Contains(result.Body.String(), "id=\"return-url\"") {
+						t.Fatal("result should provide a return link without polling")
+					}
+					if scenario.wantCancellationPending && !strings.Contains(result.Body.String(), "انصراف ثبت شد") {
+						t.Fatal("pending cancellation is missing from the result")
+					}
+					request(h, "POST", "/pay/callback/sadad", "application/x-www-form-urlencoded", body, "")
+				}
+				if got := start(); got.Code != 303 || got.Header().Get("Location") != resultPath {
+					t.Fatal("a returned bank token must not reopen Sadad")
 				}
 			} else {
 				_, err := g.db.Exec(`UPDATE payments SET status='REQUIRES_RECONCILIATION', bank_code='-1',
@@ -493,13 +512,15 @@ func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
-			wantStatus := failed
-			if scenario.verifyCode == "100" {
-				wantStatus = paid
+			for range 4 {
+				got := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
+				if got.Status != scenario.wantStatus || got.FailureReason != scenario.reason ||
+					got.CheckoutReady || got.CancellationPending != scenario.wantCancellationPending {
+					t.Fatal(got)
+				}
 			}
-			if got.Status != wantStatus || got.FailureReason != scenario.reason || got.CheckoutReady {
-				t.Fatal(got)
+			if creates.Load() != 1 || verifies.Load() != 1 {
+				t.Fatalf("bank received %d creates and %d verifies, expected one each", creates.Load(), verifies.Load())
 			}
 		})
 	}

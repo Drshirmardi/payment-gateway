@@ -11,6 +11,7 @@ import (
 const bankLease = 30 * time.Second
 const sadadPaymentWindow = 15 * time.Minute
 const sadadReconciliationWindow = 30 * time.Minute
+const sadadVerifyInterval = 2 * time.Minute
 
 func (g *Gateway) start(ctx context.Context, token string) (payment, error) {
 	now := time.Now().Unix()
@@ -38,7 +39,7 @@ func (g *Gateway) start(ctx context.Context, token string) (payment, error) {
 	default:
 		var verifyAt any
 		if g.mode == "live" {
-			verifyAt = time.Now().Add(2 * time.Minute).Unix()
+			verifyAt = time.Now().Add(sadadVerifyInterval).Unix()
 		}
 		_, err = g.db.ExecContext(ctx, `UPDATE payments SET status='REDIRECT_READY',bank_token=?,bank_code=?,verify_after=?,updated_at=?
 			WHERE order_id=? AND status='STARTING' AND verify_after=?`, reply.Token, reply.Code, verifyAt, time.Now().Unix(), p.OrderID, due)
@@ -62,9 +63,9 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 		WHERE order_id=? AND bank_token IS NOT NULL AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
 		AND (verify_lease_until IS NULL OR verify_lease_until<=?)
 		AND bank_code!='VERIFY_MISMATCH'
-		AND (verify_after<=? OR (? AND (status='REDIRECT_READY' OR verify_after IS NULL))
+		AND (verify_after<=? OR (? AND (status='REDIRECT_READY' OR (verify_after IS NULL AND updated_at<=?)))
 		     OR (verify_after IS NULL AND bank_started_at>0 AND bank_started_at<=? AND updated_at<=?))
-		RETURNING `+paymentColumns, lease, now, orderID, now, now, force, now-int64(sadadPaymentWindow.Seconds()), now-60))
+		RETURNING `+paymentColumns, lease, now, orderID, now, now, force, now-60, now-int64(sadadPaymentWindow.Seconds()), now-60))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -74,6 +75,9 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 
 	reply, verifyErr := g.bank.verify(ctx, p.BankToken)
 	if verifyErr == nil {
+		if p.CallbackReason != "" {
+			slog.Info("Sadad verify after browser return", "order", p.OrderID, "code", reply.Code)
+		}
 		switch reply.Code {
 		case "0", "100":
 			if reply.OrderID == p.OrderID && reply.Amount == p.Amount {
@@ -97,10 +101,11 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 		slog.Warn("Sadad verify unavailable", "order", p.OrderID)
 	}
 	reconciliationCutoff := now - int64(sadadReconciliationWindow.Seconds())
+	nextVerify := min(now+int64(sadadVerifyInterval.Seconds()), p.BankStartedAt+int64(sadadReconciliationWindow.Seconds()))
 	_, err = g.db.ExecContext(ctx, `UPDATE payments
 		SET status=CASE WHEN NOT ? AND bank_started_at>? THEN status ELSE 'REQUIRES_RECONCILIATION' END,
 		bank_code=?,verify_after=CASE WHEN bank_started_at>? THEN ? END,verify_lease_until=NULL,updated_at=?
-		WHERE order_id=? AND verify_lease_until=?`, force, reconciliationCutoff, reply.Code, reconciliationCutoff, now+60, now, p.OrderID, lease)
+		WHERE order_id=? AND verify_lease_until=?`, force, reconciliationCutoff, reply.Code, reconciliationCutoff, nextVerify, now, p.OrderID, lease)
 	return err
 }
 
