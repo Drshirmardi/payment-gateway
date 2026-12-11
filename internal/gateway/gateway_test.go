@@ -442,3 +442,65 @@ func TestAmbiguousBankRequestAndProofMismatch(t *testing.T) {
 		})
 	}
 }
+
+func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
+	for _, scenario := range []struct {
+		name, callback, verifyCode, reason string
+	}{
+		{"cancelled", "rescode=-1&SwitchResCode=17", "101", "USER_CANCELLED"},
+		{"ordinary failure", "rescode=-1&SwitchResCode=51", "101", "PAYMENT_EXPIRED"},
+		{"paid despite browser cancellation", "rescode=-1&SwitchResCode=17", "100", ""},
+		{"abandoned legacy order", "", "-1", "PAYMENT_EXPIRED"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			bankServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/PaymentRequest") {
+					io.WriteString(w, `{"ResCode":0,"Token":"test-token"}`)
+					return
+				}
+				io.WriteString(w, `{"ResCode":"`+scenario.verifyCode+`","OrderId":42,"Amount":1250000}`)
+			}))
+			defer bankServer.Close()
+			cfg := testConfig(t, "live", "")
+			client := cfg.Clients["mushroom"]
+			client.ReturnURL = "https://mushroom.example/payment/result"
+			cfg.Clients["mushroom"] = client
+			g := openTestGateway(t, cfg)
+			provider := g.bank.(sadad)
+			provider.baseURL, provider.client = bankServer.URL, bankServer.Client()
+			g.bank = provider
+			h := g.Handler()
+			p := decodePayment(t, request(h, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 201)
+			start := func() *httptest.ResponseRecorder { return request(h, "POST", p.CheckoutURL, "", "", "") }
+			if first, second := start(), start(); first.Code != 303 || first.Header().Get("Location") != second.Header().Get("Location") {
+				t.Fatal("checkout did not resume the same bank token")
+			}
+			if scenario.callback != "" {
+				body := "orderid=42&TOKEN=test-token&" + scenario.callback
+				res := request(h, "POST", "/pay/callback/sadad", "application/x-www-form-urlencoded", body, "")
+				if res.Code != 303 {
+					t.Fatal(res.Code)
+				}
+				result := request(h, "GET", res.Header().Get("Location"), "", "", "")
+				if strings.Contains(result.Body.String(), "id=\"poll-url\"") || !strings.Contains(result.Body.String(), "id=\"return-url\"") {
+					t.Fatal("terminal result should provide return without polling")
+				}
+			} else {
+				_, err := g.db.Exec(`UPDATE payments SET status='REQUIRES_RECONCILIATION', bank_code='-1',
+					bank_started_at=?,updated_at=?,verify_after=NULL WHERE order_id=42`,
+					time.Now().Add(-40*time.Minute).Unix(), time.Now().Add(-39*time.Minute).Unix())
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
+			wantStatus := failed
+			if scenario.verifyCode == "100" {
+				wantStatus = paid
+			}
+			if got.Status != wantStatus || got.FailureReason != scenario.reason || got.CheckoutReady {
+				t.Fatal(got)
+			}
+		})
+	}
+}

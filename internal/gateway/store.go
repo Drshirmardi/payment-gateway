@@ -28,13 +28,15 @@ const (
 	failed         = "FAILED"
 )
 
-const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference,return_url"
+const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference,return_url,callback_reason,bank_started_at"
 
 type payment struct {
 	OrderID                                                            int64
 	ID, CheckoutToken, Client, Reference                               string
 	Amount                                                             int64
 	Description, Status, BankToken, BankCode, BankReference, ReturnURL string
+	CallbackReason                                                     string
+	BankStartedAt                                                      int64
 }
 
 type createPayment struct {
@@ -51,23 +53,39 @@ type paymentView struct {
 	Currency      string `json:"currency"`
 	Status        string `json:"status"`
 	CheckoutURL   string `json:"checkoutUrl"`
+	CheckoutReady bool   `json:"checkoutReady"`
 	BankReference string `json:"bankReference,omitempty"`
 	ResultCode    string `json:"providerResultCode,omitempty"`
+	FailureReason string `json:"failureReason,omitempty"`
 }
 
 func (p payment) view(origin string) paymentView {
+	reason := ""
+	if p.Status == failed {
+		reason = p.CallbackReason
+		if reason == "" && p.BankToken != "" && (p.BankCode == "101" || p.BankCode == "-1") {
+			reason = "PAYMENT_EXPIRED"
+		}
+	}
 	return paymentView{
 		ID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR",
 		Status: p.Status, CheckoutURL: origin + "/pay/checkout/" + p.CheckoutToken,
-		BankReference: p.BankReference, ResultCode: p.BankCode,
+		CheckoutReady: p.Status == pending || p.canResumeBank(),
+		BankReference: p.BankReference, ResultCode: p.BankCode, FailureReason: reason,
 	}
+}
+
+func (p payment) canResumeBank() bool {
+	return (p.Status == redirectReady || p.Status == reconciliation) && p.BankToken != "" &&
+		p.CallbackReason == "" && p.BankCode != "VERIFY_MISMATCH" && p.BankStartedAt > 0 &&
+		time.Now().Unix()-p.BankStartedAt < int64(sadadPaymentWindow.Seconds())
 }
 
 type scanner interface{ Scan(...any) error }
 
 func readPayment(row scanner) (p payment, err error) {
 	err = row.Scan(&p.OrderID, &p.ID, &p.CheckoutToken, &p.Client, &p.Reference, &p.Amount,
-		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference, &p.ReturnURL)
+		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference, &p.ReturnURL, &p.CallbackReason, &p.BankStartedAt)
 	return
 }
 
@@ -102,7 +120,12 @@ func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64)
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
-	if err := ensureReturnURLColumn(ctx, tx); err != nil {
+	if err := ensurePaymentColumn(ctx, tx, "return_url",
+		"ALTER TABLE payments ADD COLUMN return_url TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensurePaymentColumn(ctx, tx, "callback_reason",
+		"ALTER TABLE payments ADD COLUMN callback_reason TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_settings (id,mode,next_order_id) VALUES (1,?,?)
@@ -122,7 +145,7 @@ func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64)
 	return tx.Commit()
 }
 
-func ensureReturnURLColumn(ctx context.Context, tx *sql.Tx) error {
+func ensurePaymentColumn(ctx context.Context, tx *sql.Tx, column, migration string) error {
 	rows, err := tx.QueryContext(ctx, "PRAGMA table_info(payments)")
 	if err != nil {
 		return err
@@ -135,7 +158,7 @@ func ensureReturnURLColumn(ctx context.Context, tx *sql.Tx) error {
 		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
 			return err
 		}
-		if name == "return_url" {
+		if name == column {
 			return rows.Err()
 		}
 	}
@@ -145,7 +168,7 @@ func ensureReturnURLColumn(ctx context.Context, tx *sql.Tx) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "ALTER TABLE payments ADD COLUMN return_url TEXT NOT NULL DEFAULT ''")
+	_, err = tx.ExecContext(ctx, migration)
 	return err
 }
 

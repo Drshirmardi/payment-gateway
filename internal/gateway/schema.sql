@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS payments (
         ('PENDING','STARTING','REDIRECT_READY','REQUIRES_RECONCILIATION','PAID','FAILED')),
     bank_token TEXT UNIQUE,
     bank_code TEXT NOT NULL DEFAULT '',
+    callback_reason TEXT NOT NULL DEFAULT '',
     bank_reference TEXT NOT NULL DEFAULT '',
     verify_after INTEGER,
     verify_lease_until INTEGER,
