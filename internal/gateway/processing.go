@@ -9,6 +9,8 @@ import (
 )
 
 const bankLease = 30 * time.Second
+const sadadPaymentWindow = 15 * time.Minute
+const sadadReconciliationWindow = 30 * time.Minute
 
 func (g *Gateway) start(ctx context.Context, token string) (payment, error) {
 	now := time.Now().Unix()
@@ -59,8 +61,10 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 	p, err := readPayment(g.db.QueryRowContext(ctx, `UPDATE payments SET verify_lease_until=?,updated_at=?
 		WHERE order_id=? AND bank_token IS NOT NULL AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
 		AND (verify_lease_until IS NULL OR verify_lease_until<=?)
-		AND (verify_after<=? OR (? AND (status='REDIRECT_READY' OR verify_after IS NULL)))
-		RETURNING `+paymentColumns, lease, now, orderID, now, now, force))
+		AND bank_code!='VERIFY_MISMATCH'
+		AND (verify_after<=? OR (? AND (status='REDIRECT_READY' OR verify_after IS NULL))
+		     OR (verify_after IS NULL AND bank_started_at>0 AND bank_started_at<=? AND updated_at<=?))
+		RETURNING `+paymentColumns, lease, now, orderID, now, now, force, now-int64(sadadPaymentWindow.Seconds()), now-60))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -81,16 +85,22 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 			return err
 		case "101":
 			return g.settle(ctx, p.OrderID, failed, reply.Code, "", lease)
+		case "-1":
+			// A token can still be unpaid while the customer is on the bank page.
+			if p.BankStartedAt > 0 && now-p.BankStartedAt >= int64(sadadReconciliationWindow.Seconds()) {
+				return g.settle(ctx, p.OrderID, failed, reply.Code, "", lease)
+			}
 		}
 	}
 	now = time.Now().Unix()
 	if verifyErr != nil {
 		slog.Warn("Sadad verify unavailable", "order", p.OrderID)
 	}
+	reconciliationCutoff := now - int64(sadadReconciliationWindow.Seconds())
 	_, err = g.db.ExecContext(ctx, `UPDATE payments
 		SET status=CASE WHEN NOT ? AND bank_started_at>? THEN status ELSE 'REQUIRES_RECONCILIATION' END,
 		bank_code=?,verify_after=CASE WHEN bank_started_at>? THEN ? END,verify_lease_until=NULL,updated_at=?
-		WHERE order_id=? AND verify_lease_until=?`, force, now-30*60, reply.Code, now-30*60, now+60, now, p.OrderID, lease)
+		WHERE order_id=? AND verify_lease_until=?`, force, reconciliationCutoff, reply.Code, reconciliationCutoff, now+60, now, p.OrderID, lease)
 	return err
 }
 

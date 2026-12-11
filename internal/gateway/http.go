@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -164,6 +165,16 @@ func (g *Gateway) getPayment(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, err)
 		return
 	}
+	if g.mode == "live" && p.BankToken != "" && (p.Status == redirectReady || p.Status == reconciliation) &&
+		time.Now().Unix()-p.BankStartedAt >= int64(sadadPaymentWindow.Seconds()) {
+		if err = g.verify(r.Context(), p.OrderID, false); err == nil {
+			p, err = g.byCheckout(r.Context(), p.CheckoutToken)
+		}
+		if err != nil {
+			unavailable(w, err)
+			return
+		}
+	}
 	writeJSON(w, 200, p.view(g.origin))
 }
 
@@ -172,7 +183,7 @@ func (g *Gateway) checkout(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if p.Status != pending && p.Status != redirectReady {
+	if p.Status != pending && !p.canResumeBank() {
 		http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
 		return
 	}
@@ -196,7 +207,7 @@ func (g *Gateway) beginPayment(w http.ResponseWriter, r *http.Request) {
 		}
 		p = updated
 	}
-	if p.Status == redirectReady {
+	if p.canResumeBank() {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		http.Redirect(w, r, g.bank.purchaseURL(p), http.StatusSeeOther)
 		return
@@ -218,20 +229,22 @@ func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_CALLBACK")
 		return
 	}
-	for _, field := range []string{"OrderId", "Token", "token", "ResCode"} {
-		if len(r.PostForm[field]) > 1 {
-			writeError(w, 400, "INVALID_CALLBACK")
-			return
+	fields := make(map[string]string, 4)
+	for key, values := range r.PostForm {
+		field := strings.ToLower(key)
+		switch field {
+		case "orderid", "token", "rescode", "switchrescode":
+			if _, duplicate := fields[field]; duplicate || len(values) != 1 {
+				writeError(w, 400, "INVALID_CALLBACK")
+				return
+			}
+			fields[field] = values[0]
 		}
 	}
-	orderID, orderErr := strconv.ParseInt(r.PostForm.Get("OrderId"), 10, 64)
-	_, codeErr := strconv.ParseInt(r.PostForm.Get("ResCode"), 10, 32)
-	bankToken := r.PostForm.Get("Token")
-	if !r.PostForm.Has("Token") {
-		bankToken = r.PostForm.Get("token")
-	}
-	if orderErr != nil || orderID <= 0 || codeErr != nil || bankToken == "" || len(bankToken) > 1024 ||
-		(r.PostForm.Has("token") && r.PostForm.Get("token") != bankToken) {
+	orderID, orderErr := strconv.ParseInt(fields["orderid"], 10, 64)
+	code, codeErr := strconv.ParseInt(fields["rescode"], 10, 32)
+	bankToken := fields["token"]
+	if orderErr != nil || orderID <= 0 || codeErr != nil || bankToken == "" || len(bankToken) > 1024 {
 		writeError(w, 400, "INVALID_CALLBACK")
 		return
 	}
@@ -243,6 +256,19 @@ func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		unavailable(w, err)
 		return
+	}
+	switchCode, _ := strconv.ParseInt(fields["switchrescode"], 10, 32)
+	if code != 0 {
+		slog.Info("Sadad returned a non-success result", "order", p.OrderID, "code", code, "switch_code", switchCode)
+	}
+	if code != 0 && switchCode == 17 {
+		// Record only a reason hint. Verify still decides the financial outcome.
+		_, err = g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason='USER_CANCELLED'
+			WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')`, p.OrderID)
+		if err != nil {
+			unavailable(w, err)
+			return
+		}
 	}
 	if err := g.verify(r.Context(), p.OrderID, true); err != nil {
 		unavailable(w, err)
@@ -263,6 +289,9 @@ func (g *Gateway) result(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Status == failed {
 		title, message = "پرداخت ناموفق", "این تراکنش نهایی نشد."
+		if p.CallbackReason == "USER_CANCELLED" {
+			title, message = "پرداخت لغو شد", "برای تلاش دوباره به برنامه برگردید."
+		}
 	}
 	g.render(w, p, "result", title, message)
 }
