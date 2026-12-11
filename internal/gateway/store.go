@@ -47,23 +47,25 @@ type createPayment struct {
 }
 
 type paymentView struct {
-	ID            string `json:"paymentId"`
-	Reference     string `json:"reference"`
-	Amount        int64  `json:"amount"`
-	Currency      string `json:"currency"`
-	Status        string `json:"status"`
-	CheckoutURL   string `json:"checkoutUrl"`
-	CheckoutReady bool   `json:"checkoutReady"`
-	BankReference string `json:"bankReference,omitempty"`
-	ResultCode    string `json:"providerResultCode,omitempty"`
-	FailureReason string `json:"failureReason,omitempty"`
+	ID                  string `json:"paymentId"`
+	Reference           string `json:"reference"`
+	Amount              int64  `json:"amount"`
+	Currency            string `json:"currency"`
+	Status              string `json:"status"`
+	CheckoutURL         string `json:"checkoutUrl"`
+	CheckoutReady       bool   `json:"checkoutReady"`
+	BankReference       string `json:"bankReference,omitempty"`
+	ResultCode          string `json:"providerResultCode,omitempty"`
+	FailureReason       string `json:"failureReason,omitempty"`
+	CancellationPending bool   `json:"cancellationPending,omitempty"`
 }
 
 func (p payment) view(origin string) paymentView {
 	reason := ""
 	if p.Status == failed {
-		reason = p.CallbackReason
-		if reason == "" && p.BankToken != "" && (p.BankCode == "101" || p.BankCode == "-1") {
+		if p.CallbackReason == "USER_CANCELLED" {
+			reason = p.CallbackReason
+		} else if p.BankToken != "" && (p.BankCode == "101" || p.BankCode == "-1") {
 			reason = "PAYMENT_EXPIRED"
 		}
 	}
@@ -72,7 +74,12 @@ func (p payment) view(origin string) paymentView {
 		Status: p.Status, CheckoutURL: origin + "/pay/checkout/" + p.CheckoutToken,
 		CheckoutReady: p.Status == pending || p.canResumeBank(),
 		BankReference: p.BankReference, ResultCode: p.BankCode, FailureReason: reason,
+		CancellationPending: p.cancellationPending(),
 	}
+}
+
+func (p payment) cancellationPending() bool {
+	return p.CallbackReason == "USER_CANCELLED" && (p.Status == redirectReady || p.Status == reconciliation)
 }
 
 func (p payment) canResumeBank() bool {

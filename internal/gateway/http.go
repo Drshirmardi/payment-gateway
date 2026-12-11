@@ -165,8 +165,10 @@ func (g *Gateway) getPayment(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, err)
 		return
 	}
+	// The worker handles active payments. This narrowly recovers older orders
+	// after automatic reconciliation has ended.
 	if g.mode == "live" && p.BankToken != "" && (p.Status == redirectReady || p.Status == reconciliation) &&
-		time.Now().Unix()-p.BankStartedAt >= int64(sadadPaymentWindow.Seconds()) {
+		p.BankStartedAt > 0 && time.Now().Unix()-p.BankStartedAt >= int64(sadadReconciliationWindow.Seconds()) {
 		if err = g.verify(r.Context(), p.OrderID, false); err == nil {
 			p, err = g.byCheckout(r.Context(), p.CheckoutToken)
 		}
@@ -261,18 +263,32 @@ func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
 	if code != 0 {
 		slog.Info("Sadad returned a non-success result", "order", p.OrderID, "code", code, "switch_code", switchCode)
 	}
-	if code != 0 && switchCode == 17 {
-		// Record only a reason hint. Verify still decides the financial outcome.
-		_, err = g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason='USER_CANCELLED'
-			WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')`, p.OrderID)
+	verifyNow := code == 0
+	if code != 0 {
+		reason := "BANK_RETURNED"
+		if code == 17 || switchCode == 17 {
+			reason = "USER_CANCELLED"
+		}
+		// Keep the returned token out of checkout. Only Verify can settle the payment.
+		result, err := g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason=?
+			WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
+			AND (callback_reason='' OR (callback_reason='BANK_RETURNED' AND ?='USER_CANCELLED'))`, reason, p.OrderID, reason)
 		if err != nil {
 			unavailable(w, err)
 			return
 		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			unavailable(w, err)
+			return
+		}
+		verifyNow = changed > 0
 	}
-	if err := g.verify(r.Context(), p.OrderID, true); err != nil {
-		unavailable(w, err)
-		return
+	if verifyNow {
+		if err := g.verify(r.Context(), p.OrderID, true); err != nil {
+			unavailable(w, err)
+			return
+		}
 	}
 	http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
 }
@@ -283,7 +299,12 @@ func (g *Gateway) result(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	title := "پرداخت در انتظار تأیید"
-	message := "برای مشاهدهٔ وضعیت، صفحه را دوباره بررسی کنید."
+	message := "برای مشاهدهٔ وضعیت به برنامه برگردید."
+	if p.cancellationPending() {
+		title, message = "انصراف ثبت شد", "نتیجهٔ نهایی در حال بررسی است. وضعیت را در برنامه ببینید."
+	} else if p.Status != paid && p.Status != failed && p.CallbackReason == "BANK_RETURNED" {
+		message = "پرداخت در صفحهٔ سداد تکمیل نشد. وضعیت نهایی را در برنامه بررسی کنید."
+	}
 	if p.Status == paid {
 		title, message = "پرداخت موفق", "پرداخت شما تأیید شد."
 	}
@@ -364,10 +385,9 @@ func (g *Gateway) render(w http.ResponseWriter, p payment, page, title, message 
 	data := struct {
 		Payment                                              payment
 		Page, Title, Message, Amount, Unit, ReturnURL, Nonce string
-		Waiting                                              bool
 	}{
 		Payment: p, Page: page, Title: title, Message: message, Amount: formatAmount(amount),
-		Unit: unit, ReturnURL: returnURL, Nonce: nonce, Waiting: p.Status != paid && p.Status != failed,
+		Unit: unit, ReturnURL: returnURL, Nonce: nonce,
 	}
 	var html bytes.Buffer
 	if err := pages.Execute(&html, data); err != nil {

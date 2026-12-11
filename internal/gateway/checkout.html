@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
   <meta name="robots" content="noindex, nofollow">
-  <meta name="referrer" content="same-origin">
+  <meta name="referrer" content="{{if eq .Page "result"}}no-referrer{{else}}same-origin{{end}}">
 
   <title>{{.Title}}</title>
 
@@ -53,7 +53,7 @@
       place-items: center;
 
       background: var(--background);
-      overflow: hidden;
+      padding: 16px;
 
       -webkit-tap-highlight-color: transparent;
       overscroll-behavior: none;
@@ -88,8 +88,19 @@
       opacity: calc((var(--i) + 1) / 12);
     }
 
-    .spinner.is-stopped {
-      animation-play-state: paused;
+    .result {
+      width: min(100%, 28rem);
+      text-align: center;
+      line-height: 1.65;
+    }
+
+    .result a {
+      display: inline-block;
+      margin-top: 8px;
+      padding: 8px 16px;
+      border: 1px solid currentColor;
+      border-radius: 8px;
+      color: var(--accent);
     }
 
     .sr-only {
@@ -121,6 +132,13 @@
 
 <body>
 
+  {{if eq .Page "result"}}
+  <main class="result">
+    <h1>{{.Title}}</h1>
+    <p>{{.Message}}</p>
+    {{if .ReturnURL}}<a id="return-url" href="{{.ReturnURL}}" rel="noreferrer">بازگشت به برنامه</a>{{end}}
+  </main>
+  {{else}}
   <main id="loader" class="spinner" role="status" aria-label="{{.Title}}" aria-busy="true">
     <div class="sr-only">
       {{.Payment.Description}}، {{.Amount}} {{.Unit}}
@@ -140,137 +158,11 @@
     <span style="--i:11"></span>
   </main>
 
-  {{if or (eq .Page "checkout") (eq .Page "mock")}}
   <form id="payment-form" method="post" hidden></form>
-  {{else if eq .Page "result"}}
-    <p>{{.Title}}</p>
-    {{if .ReturnURL}}<a id="return-url" href="{{.ReturnURL}}" rel="noreferrer">بازگشت به برنامه</a>{{end}}
-    {{if .Waiting}}<a id="poll-url" href="/pay/result/{{.Payment.CheckoutToken}}" hidden></a>{{end}}
-  {{end}}
-
   <script nonce="{{.Nonce}}">
-    (() => {
-      "use strict";
-
-      const POLL_INTERVAL = 3000;
-      const MAX_POLL_ATTEMPTS = 2;
-
-      const loader = document.getElementById("loader");
-      const form = document.getElementById("payment-form");
-      const returnLink = document.getElementById("return-url");
-      const pollLink = document.getElementById("poll-url");
-
-      let transitioning = false;
-
-      function stopLoader() {
-        loader.classList.add("is-stopped");
-        loader.setAttribute("aria-busy", "false");
-      }
-
-      function getSafeURL(element) {
-        if (!element) return null;
-
-        const href = element.getAttribute("href");
-
-        if (!href || href.startsWith("#")) {
-          return null;
-        }
-
-        try {
-          const url = new URL(href, window.location.href);
-
-          if (
-            url.protocol !== "https:" &&
-            url.protocol !== "http:"
-          ) {
-            return null;
-          }
-
-          return url;
-        } catch {
-          return null;
-        }
-      }
-
-      function redirect(url) {
-        if (transitioning || !url) return false;
-
-        transitioning = true;
-        window.location.replace(url.href);
-
-        return true;
-      }
-
-      function submitPayment() {
-        if (transitioning) return;
-
-        transitioning = true;
-        form.submit();
-      }
-
-      function returnToApplication() {
-        const url = getSafeURL(returnLink);
-        if (!url) {
-          stopLoader();
-          return;
-        }
-        document.querySelector('meta[name="referrer"]').content = "no-referrer";
-        redirect(url);
-      }
-
-      function pollPaymentStatus() {
-        const url = getSafeURL(pollLink);
-
-        if (!url || url.origin !== window.location.origin) {
-          returnToApplication();
-          return;
-        }
-
-        const currentURL = new URL(window.location.href);
-
-        const rawAttempts = Number(
-          currentURL.searchParams.get("_poll") || "0"
-        );
-
-        const attempts =
-          Number.isSafeInteger(rawAttempts) &&
-            rawAttempts >= 0
-            ? rawAttempts
-            : 0;
-
-        if (attempts >= MAX_POLL_ATTEMPTS) {
-          returnToApplication();
-          return;
-        }
-
-        url.searchParams.set(
-          "_poll",
-          String(attempts + 1)
-        );
-
-        window.setTimeout(() => {
-          redirect(url);
-        }, POLL_INTERVAL);
-      }
-
-      function init() {
-        if (form) {
-          submitPayment();
-          return;
-        }
-
-        if (pollLink) {
-          pollPaymentStatus();
-          return;
-        }
-
-        returnToApplication();
-      }
-
-      window.setTimeout(init, 50);
-
-    })();
+    window.setTimeout(() => document.getElementById("payment-form").submit(), 50);
   </script>
+  {{end}}
 
 </body>
 
