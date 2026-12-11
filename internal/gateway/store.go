@@ -28,19 +28,20 @@ const (
 	failed         = "FAILED"
 )
 
-const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference"
+const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference,return_url"
 
 type payment struct {
-	OrderID                                                 int64
-	ID, CheckoutToken, Client, Reference                    string
-	Amount                                                  int64
-	Description, Status, BankToken, BankCode, BankReference string
+	OrderID                                                            int64
+	ID, CheckoutToken, Client, Reference                               string
+	Amount                                                             int64
+	Description, Status, BankToken, BankCode, BankReference, ReturnURL string
 }
 
 type createPayment struct {
 	Reference   string `json:"reference"`
 	Amount      int64  `json:"amount"`
 	Description string `json:"description"`
+	ReturnURL   string `json:"returnUrl,omitempty"`
 }
 
 type paymentView struct {
@@ -66,7 +67,7 @@ type scanner interface{ Scan(...any) error }
 
 func readPayment(row scanner) (p payment, err error) {
 	err = row.Scan(&p.OrderID, &p.ID, &p.CheckoutToken, &p.Client, &p.Reference, &p.Amount,
-		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference)
+		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference, &p.ReturnURL)
 	return
 }
 
@@ -101,6 +102,9 @@ func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64)
 	if _, err := tx.ExecContext(ctx, schema); err != nil {
 		return err
 	}
+	if err := ensureReturnURLColumn(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_settings (id,mode,next_order_id) VALUES (1,?,?)
 		ON CONFLICT (id) DO NOTHING`, mode, firstOrderID); err != nil {
 		return err
@@ -116,6 +120,33 @@ func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64)
 		return err
 	}
 	return tx.Commit()
+}
+
+func ensureReturnURLColumn(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info(payments)")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, dataType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if name == "return_url" {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "ALTER TABLE payments ADD COLUMN return_url TEXT NOT NULL DEFAULT ''")
+	return err
 }
 
 func randomID(size int) string {
@@ -140,7 +171,18 @@ func (g *Gateway) create(ctx context.Context, client string, input createPayment
 		if p.Amount != input.Amount || p.Description != input.Description {
 			return payment{}, false, errReferenceConflict
 		}
-		return p, false, nil
+		if input.ReturnURL == "" || p.ReturnURL == input.ReturnURL {
+			return p, false, nil
+		}
+		if p.ReturnURL != "" {
+			return payment{}, false, errReferenceConflict
+		}
+		// Payments created before return URLs were supported can receive their first destination on retry.
+		if _, err := tx.ExecContext(ctx, "UPDATE payments SET return_url=? WHERE order_id=?", input.ReturnURL, p.OrderID); err != nil {
+			return payment{}, false, err
+		}
+		p.ReturnURL = input.ReturnURL
+		return p, false, tx.Commit()
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return payment{}, false, err
@@ -153,9 +195,9 @@ func (g *Gateway) create(ctx context.Context, client string, input createPayment
 	}
 	now := time.Now().Unix()
 	p, err = readPayment(tx.QueryRowContext(ctx, `INSERT INTO payments
-		(order_id,id,checkout_token,client,reference,amount,description,status,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,'PENDING',?,?) RETURNING `+paymentColumns,
-		orderID, randomID(16), randomID(32), client, input.Reference, input.Amount, input.Description, now, now))
+		(order_id,id,checkout_token,client,reference,amount,description,return_url,status,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,'PENDING',?,?) RETURNING `+paymentColumns,
+		orderID, randomID(16), randomID(32), client, input.Reference, input.Amount, input.Description, input.ReturnURL, now, now))
 	if err != nil {
 		return payment{}, false, err
 	}

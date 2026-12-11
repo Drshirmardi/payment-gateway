@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,8 +26,42 @@ import (
 var checkoutHTML string
 var pages = template.Must(template.New("payment").Parse(checkoutHTML))
 var referencePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+var returnParameterPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,31}$`)
 
 func validReference(s string) bool { return referencePattern.MatchString(s) }
+
+func (g *Gateway) defaultReturnURL(client string) string {
+	if configured := g.clients[client].ReturnURL; configured != "" {
+		return configured
+	}
+	// The original live installer created a pilot client with no return URL.
+	if client == "pilot" && strings.HasPrefix(g.origin, "https://") {
+		return g.origin
+	}
+	return ""
+}
+
+func validPaymentReturnURL(raw, allowed string) bool {
+	base, err := url.Parse(allowed)
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil {
+		return false
+	}
+	target, err := url.Parse(raw)
+	if err != nil || target.Scheme != base.Scheme || target.User != nil || strings.Contains(raw, "#") ||
+		!strings.EqualFold(target.Host, base.Host) || target.Opaque != "" {
+		return false
+	}
+	query, err := url.ParseQuery(target.RawQuery)
+	if err != nil || len(query) > 8 {
+		return false
+	}
+	for key, values := range query {
+		if !returnParameterPattern.MatchString(key) || len(values) != 1 || len(values[0]) > 512 || strings.ContainsAny(values[0], "\r\n\x00") {
+			return false
+		}
+	}
+	return true
+}
 
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -95,6 +130,10 @@ func (g *Gateway) createPayment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "INVALID_PAYMENT")
 		return
 	}
+	if input.ReturnURL != "" && !validPaymentReturnURL(input.ReturnURL, g.defaultReturnURL(client)) {
+		writeError(w, 400, "INVALID_RETURN_URL")
+		return
+	}
 	p, created, err := g.create(r.Context(), client, input)
 	if errors.Is(err, errReferenceConflict) {
 		writeError(w, 409, "REFERENCE_CONFLICT")
@@ -137,7 +176,7 @@ func (g *Gateway) checkout(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
 		return
 	}
-	g.render(w, p, "checkout", "پرداخت سفارش", "", true)
+	g.render(w, p, "checkout", "پرداخت سفارش", "")
 }
 
 func (g *Gateway) beginPayment(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +264,7 @@ func (g *Gateway) result(w http.ResponseWriter, r *http.Request) {
 	if p.Status == failed {
 		title, message = "پرداخت ناموفق", "این تراکنش نهایی نشد."
 	}
-	g.render(w, p, "result", title, message, p.Status == pending || p.Status == redirectReady)
+	g.render(w, p, "result", title, message)
 }
 
 func (g *Gateway) mockCheckout(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +276,7 @@ func (g *Gateway) mockCheckout(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
 		return
 	}
-	g.render(w, p, "mock", "پرداخت آزمایشی", "", true)
+	g.render(w, p, "mock", "پرداخت آزمایشی", "")
 }
 
 func (g *Gateway) mockConfirm(w http.ResponseWriter, r *http.Request) {
@@ -283,24 +322,31 @@ func (g *Gateway) sameOrigin(r *http.Request) bool {
 	return r.Header.Get("Sec-Fetch-Site") != "cross-site" && (origin == "" || origin == g.origin)
 }
 
-func (g *Gateway) render(w http.ResponseWriter, p payment, page, title, message string, canPay bool) {
+func (g *Gateway) render(w http.ResponseWriter, p payment, page, title, message string) {
 	amount, unit := p.Amount, "ریال"
 	if amount%10 == 0 {
 		amount, unit = amount/10, "تومان"
 	}
+	returnURL := p.ReturnURL
+	if returnURL == "" {
+		returnURL = g.defaultReturnURL(p.Client)
+	}
+	nonce := randomID(16)
 	data := struct {
-		Payment                                       payment
-		Page, Title, Message, Amount, Unit, ReturnURL string
-		CanPay, Mock, Waiting                         bool
-	}{p, page, title, message, formatAmount(amount), unit, g.clients[p.Client].ReturnURL, canPay, g.mode == "mock",
-		p.Status != paid && p.Status != failed}
+		Payment                                              payment
+		Page, Title, Message, Amount, Unit, ReturnURL, Nonce string
+		Waiting                                              bool
+	}{
+		Payment: p, Page: page, Title: title, Message: message, Amount: formatAmount(amount),
+		Unit: unit, ReturnURL: returnURL, Nonce: nonce, Waiting: p.Status != paid && p.Status != failed,
+	}
 	var html bytes.Buffer
 	if err := pages.Execute(&html, data); err != nil {
 		unavailable(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://sadad.shaparak.ir")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+nonce+"'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://sadad.shaparak.ir")
 	_, _ = w.Write(html.Bytes())
 }
 

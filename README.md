@@ -4,9 +4,9 @@ A Go service for Sadad payments. Mushroom and Mana own prices, product orders, u
 
 ## Run locally
 
-Copy `.env.example` to `.env` and replace the pilot API key with a random value of at least 32 characters. `GATEWAY_CLIENTS_JSON` contains the client map as one JSON value; it can contain multiple named clients. If a webhook URL is configured, generate a separate signing secret. For a test with no receiver, leave both webhook settings empty. `.env` is ignored by Git and must stay outside public web directories.
+Copy `.env.example` to `.env` and replace the pilot API key with a random value of at least 32 characters. `GATEWAY_CLIENTS_JSON` contains the client map as one JSON value; it can contain multiple named clients, each with a separate API key and HTTPS return URL. A create-payment request may select a path and add bounded query parameters on that client's configured origin. When the request omits `returnUrl`, the result page uses the client's configured default. The original installer's `pilot` client falls back to the Gateway public origin if its return URL is empty and the origin uses HTTPS. The installer accepts `GATEWAY_CLIENT_NAME` and `GATEWAY_CLIENT_RETURN_ORIGIN` for fresh installations. If a webhook URL is configured, generate a separate signing secret. For a test with no receiver, leave both webhook settings empty. `.env` is ignored by Git and must stay outside public web directories.
 
-Run `docker compose --env-file .env up --build`. The Compose service also loads `.env` into the container. The default binds to loopback and opens a simulated checkout at `http://127.0.0.1:38473`. Mock mode has an explicit simulation button and cannot contact Sadad. For a direct Go run, export the same settings and set `GATEWAY_DB_PATH=payments.sqlite`. Start it with `go run ./cmd/gateway`. Build and test with Go 1.26 or newer. The container uses Go 1.27.5.
+Run `docker compose --env-file .env up --build`. The Compose service also loads `.env` into the container. The default binds to loopback and opens a simulated checkout at `http://127.0.0.1:38473`. The spinner submits the checkout automatically. In mock mode the browser completes the simulated payment without contacting Sadad. For a direct Go run, export the same settings and set `GATEWAY_DB_PATH=payments.sqlite`. Start it with `go run ./cmd/gateway`. Build and test with Go 1.26 or newer. The container uses Go 1.27.5.
 
 ## Client API
 
@@ -28,10 +28,10 @@ POST /pay/api/v1/payments
 Authorization: Bearer <client API key>
 Content-Type: application/json
 
-{"reference":"order-82","amount":2000000,"description":"خرید ارزیابی مزاج"}
+{"reference":"order-82","amount":2000000,"description":"خرید ارزیابی مزاج","returnUrl":"https://app.example.com/payment/complete?order=82"}
 ```
 
-The status is `201` on creation and `200` on an exact retry. Reusing the same client reference with a different amount or description returns `409`. Each product assigns a stable, opaque reference before calling the gateway. The product backend supplies a whole amount in **IRR**, from 1 to 9,007,199,254,740,991. Keep personal information out of references and payment descriptions.
+The status is `201` on creation and `200` on an idempotent retry. Reusing the same client reference with a different amount or description returns `409`. A retry may add the first explicit return URL to an existing payment. A retry that omits the URL reuses the saved destination, while a different explicit URL returns `409` once a destination is saved. Each product assigns a stable, opaque reference before calling the gateway. The product backend supplies a whole amount in **IRR**, from 1 to 9,007,199,254,740,991. Keep personal information out of references and payment descriptions.
 
 The response contains `paymentId`, `reference`, `amount`, `currency`, `status` and `checkoutUrl`. The status response may also include `bankReference` and `providerResultCode`. Use the checkout URL to navigate the user and treat it as a bearer link. Keep it out of analytics, log exports and messages to third parties.
 
@@ -94,13 +94,17 @@ For a restore rehearsal, use an isolated copy with gateway traffic and external 
 
 `.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmardi/payment-gateway`. The installer pulls `:main` by default and pins the resolved digest in its config. To install a specific CI image on every server, pass its digest with `GATEWAY_IMAGE_DIGEST=sha256:...`.
 
-Before installing on the original server, restrict TCP `38473` to Production `62.3.41.75/32` in both the provider and host firewalls. Run this command as root on the original server:
+For a fresh install, run this command as root on the Gateway server:
 
 ```bash
 curl -fsSLo /root/payment-gateway-install.sh https://raw.githubusercontent.com/Drshirmardi/payment-gateway/main/deploy/install.sh && chmod 700 /root/payment-gateway-install.sh && bash /root/payment-gateway-install.sh
 ```
 
-Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints a generated pilot API key. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist.
+Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints the generated client API key once. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist.
+
+The default publishes only `127.0.0.1:38473`. On the Gateway server, configure the local Caddy HTTPS site to proxy there, then check `https://gateway-api.drshirmardi.com/healthz` from Production. For the temporary direct HTTP setup in the VPS guide, restrict TCP `38473` to `62.3.41.75/32` in both firewalls and explicitly run `GATEWAY_BIND_IP=87.248.156.103 bash /root/payment-gateway-install.sh`.
+
+On an existing installation, take a SQLite backup and update the pinned `GATEWAY_IMAGE` in `payment.env` to the new published digest. Pull it and recreate only the Gateway service with the existing Compose file. Keep the existing SQLite directory, client API keys and Sadad credentials. To finish a TLS cutover, verify that Production uses the HTTPS proxy before removing the old public port mapping.
 
 If GHCR requires authentication, use a GitHub username with access to the package and a classic personal access token with `read:packages`. Repository and package visibility are set separately.
 

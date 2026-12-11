@@ -9,10 +9,12 @@ readonly ENV_FILE="$ENV_DIR/payment.env"
 readonly APP_DIR='/opt/payment-gateway'
 readonly COMPOSE_FILE="$APP_DIR/installer.compose.yml"
 readonly DATA_DIR='/var/lib/payment-gateway/sqlite'
-readonly bind_ip=${GATEWAY_BIND_IP:-87.248.156.103}
+readonly bind_ip=${GATEWAY_BIND_IP:-127.0.0.1}
 readonly production_ip=${GATEWAY_PRODUCTION_IP:-62.3.41.75}
 readonly public_origin=${GATEWAY_PUBLIC_ORIGIN:-https://drshirmardi.com}
 readonly public_port=${GATEWAY_PUBLIC_PORT:-38473}
+readonly client_name=${GATEWAY_CLIENT_NAME:-pilot}
+readonly client_return_origin=${GATEWAY_CLIENT_RETURN_ORIGIN:-$public_origin}
 readonly first_order_id=${GATEWAY_FIRST_ORDER_ID:-}
 
 die() {
@@ -50,11 +52,14 @@ fi
 [[ ! -e "$ENV_DIR" || -d "$ENV_DIR" ]] || die "$ENV_DIR exists and is not a directory."
 
 [[ $bind_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Gateway bind IP is invalid.'
-[[ $bind_ip != 127.0.0.1 ]] || die 'Set GATEWAY_BIND_IP to the server address used by Production.'
-ip -o -4 addr show | awk -v ip="$bind_ip" '{sub(/\/.*/, "", $4); if ($4 == ip) found=1} END {exit !found}' || die 'The Gateway bind IP is not assigned to this server.'
-[[ $production_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Production server IP is invalid.'
+if [[ $bind_ip != 127.0.0.1 ]]; then
+  ip -o -4 addr show | awk -v ip="$bind_ip" '{sub(/\/.*/, "", $4); if ($4 == ip) found=1} END {exit !found}' || die 'The Gateway bind IP is not assigned to this server.'
+  [[ $production_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die 'The Production server IP is invalid.'
+fi
 [[ $public_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die 'The origin must use HTTPS and must not include a path.'
 [[ $public_port =~ ^[1-9][0-9]{3,4}$ ]] && (( public_port >= 1024 && public_port <= 65535 )) || die 'The external port must be a number from 1024 to 65535.'
+[[ $client_name =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]] || die 'GATEWAY_CLIENT_NAME is invalid.'
+[[ $client_return_origin =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || die 'GATEWAY_CLIENT_RETURN_ORIGIN must be an HTTPS origin without a path, query or fragment.'
 if [[ -n $first_order_id ]]; then
   [[ $first_order_id =~ ^[1-9][0-9]{0,18}$ ]] || die 'GATEWAY_FIRST_ORDER_ID must be a positive integer.'
   (( ${#first_order_id} < 19 )) || [[ $first_order_id < 9223372036854775807 ]] || die 'GATEWAY_FIRST_ORDER_ID exceeds the supported range.'
@@ -62,9 +67,15 @@ fi
 
 printf 'Live Sadad Gateway: http://%s:%s\n' "$bind_ip" "$public_port"
 printf 'Public checkout: %s\n' "$public_origin"
-printf 'Allow TCP %s only from %s in the provider and host firewalls.\n' "$public_port" "$production_ip"
-printf 'The upstream uses plain HTTP. Rootful Docker administrators can read live credentials.\n'
-read -r -p 'Is the firewall restriction in place and do you accept this setup? [y/N]: ' confirm
+printf 'Client return origin: %s\n' "$client_return_origin"
+printf 'Rootful Docker administrators can read live credentials.\n'
+if [[ $bind_ip == 127.0.0.1 ]]; then
+  printf 'Configure the local Caddy HTTPS reverse proxy to use this loopback address.\n'
+  read -r -p 'Continue with a loopback-only Gateway? [y/N]: ' confirm
+else
+  printf 'Direct upstream uses plain HTTP. Allow TCP %s only from %s in the provider and host firewalls.\n' "$public_port" "$production_ip"
+  read -r -p 'Is the firewall restriction in place and do you accept this setup? [y/N]: ' confirm
+fi
 [[ $confirm == y || $confirm == yes ]] || die 'Installation stopped.'
 
 read_sadad_id() {
@@ -138,7 +149,7 @@ while true; do
 done
 
 api_key=$(openssl rand -hex 32)
-clients_json=$(printf '{"pilot":{"apiKey":"%s","returnUrl":"","webhookUrl":"","webhookSecret":""}}' "$api_key")
+clients_json=$(printf '{"%s":{"apiKey":"%s","returnUrl":"%s","webhookUrl":"","webhookSecret":""}}' "$client_name" "$api_key" "$client_return_origin")
 
 if [[ ! -d "$ENV_DIR" ]]; then
   install -d -o root -g root -m 0750 "$ENV_DIR"
@@ -163,7 +174,8 @@ install -d -o 65532 -g 65532 -m 0700 "$DATA_DIR"
 chmod 0600 "$ENV_FILE"
 unset sadad_terminal_key
 
-cat > "$COMPOSE_FILE" <<'YAML'
+{
+  cat <<'YAML'
 name: payment-gateway
 services:
   gateway:
@@ -175,7 +187,11 @@ services:
       GATEWAY_DB_PATH: /data/payments.sqlite
     ports:
       - "127.0.0.1:${GATEWAY_PUBLIC_PORT:?set the public port}:8080"
-      - "${GATEWAY_BIND_IP:?set the bind IP}:${GATEWAY_PUBLIC_PORT:?set the public port}:8080"
+YAML
+  if [[ $bind_ip != 127.0.0.1 ]]; then
+    printf '%s\n' '      - "${GATEWAY_BIND_IP:?set the bind IP}:${GATEWAY_PUBLIC_PORT:?set the public port}:8080"'
+  fi
+  cat <<'YAML'
     volumes:
       - type: bind
         source: /var/lib/payment-gateway/sqlite
@@ -191,6 +207,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 25s
 YAML
+} > "$COMPOSE_FILE"
 chmod 0644 "$COMPOSE_FILE"
 
 compose=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
@@ -211,12 +228,16 @@ if [[ $healthy != true ]]; then
   die 'The service did not become healthy. Review the logs above. No data or configuration was removed.'
 fi
 
-printf '\nGateway installed in LIVE Sadad mode over plain HTTP.\n'
+printf '\nGateway installed in LIVE Sadad mode.\n'
 printf 'Local health check: http://127.0.0.1:%s/healthz\n' "$public_port"
-printf 'Production health check: http://%s:%s/healthz\n' "$bind_ip" "$public_port"
+if [[ $bind_ip == 127.0.0.1 ]]; then
+  printf 'Check /healthz from Production over HTTPS using the Gateway Caddy hostname.\n'
+else
+  printf 'Production health check: http://%s:%s/healthz\n' "$bind_ip" "$public_port"
+  printf 'Keep the source IP firewall restriction in place for the direct HTTP connection.\n'
+fi
 printf 'Pinned image: %s\n' "$image_ref"
-printf 'Pilot API key (shown only once): %s\n' "$api_key"
+printf 'API key for %s (shown only once): %s\n' "$client_name" "$api_key"
 printf 'Sadad credentials were written to the protected environment file.\n'
 printf 'Payment starts only after the Production Caddy route is configured and the owner sends a payment request.\n'
-printf 'The HTTP connection is not encrypted. Keep the source IP firewall restriction in place.\n'
 printf 'Environment file: %s (mode 0600)\n' "$ENV_FILE"

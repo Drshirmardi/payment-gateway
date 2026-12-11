@@ -1,51 +1,276 @@
 <!doctype html>
 <html lang="fa" dir="rtl">
+
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{{.Title}} | دکتر شیرمردی</title>
+
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="same-origin">
+
+  <title>{{.Title}}</title>
+
   <style>
-    * { box-sizing: border-box }
-    body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 1.25rem; background: #edf4f0; color: #172f25; font: 1rem/1.8 Tahoma, sans-serif }
-    main { width: min(100%, 28rem); padding: clamp(1.25rem, 5vw, 2.5rem); background: white; border: 1px solid #d5e2da; border-radius: 1.15rem }
-    header { color: #31614a; font-weight: bold }
-    h1 { margin: .55rem 0 1.25rem; font-size: clamp(1.55rem, 5vw, 2rem); line-height: 1.4 }
-    dl { margin: 1.25rem 0; padding: 1rem; border-radius: .75rem; background: #f0f5f2 }
-    dt { color: #385749; font-size: .85rem }
-    dd { margin: 0 0 .55rem; overflow-wrap: anywhere }
-    dd:last-child { margin-bottom: 0 }
-    strong { font-size: 1.45rem }
-    form { margin-block: 1rem }
-    button { width: 100%; padding: .8rem 1rem; border: 0; border-radius: .65rem; background: #176247; color: #fff; font: inherit; font-weight: bold; cursor: pointer }
-    a { color: #14583e; text-underline-offset: .2em }
-    button:focus-visible, a:focus-visible { outline: 3px solid #2577a5; outline-offset: 4px }
-    nav { display: flex; flex-wrap: wrap; gap: .75rem 1rem }
+    :root {
+      color-scheme: light dark;
+
+      --background: #ffffff;
+      --accent: #007aff;
+      --spinner-size: 44px;
+      --spinner-speed: 900ms;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #121212;
+        --accent: #0a84ff;
+      }
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      width: 100%;
+      height: 100%;
+      background: var(--background);
+    }
+
+    body {
+      margin: 0;
+      width: 100%;
+      min-height: 100vh;
+      min-height: 100dvh;
+
+      display: grid;
+      place-items: center;
+
+      background: var(--background);
+      overflow: hidden;
+
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior: none;
+    }
+
+    .spinner {
+      position: relative;
+
+      width: var(--spinner-size);
+      height: var(--spinner-size);
+
+      animation: spin var(--spinner-speed) steps(12, end) infinite;
+
+      will-change: transform;
+    }
+
+    .spinner span {
+      position: absolute;
+
+      top: 2px;
+      left: 20px;
+
+      width: 4px;
+      height: 11px;
+
+      border-radius: 4px;
+      background: var(--accent);
+
+      transform-origin: 2px 20px;
+      transform: rotate(calc(var(--i) * 30deg));
+
+      opacity: calc((var(--i) + 1) / 12);
+    }
+
+    .spinner.is-stopped {
+      animation-play-state: paused;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .spinner {
+        animation-duration: 2400ms;
+      }
+    }
+
+    [hidden] {
+      display: none !important;
+    }
   </style>
 </head>
+
 <body>
-  <main>
-    <header>پرداخت دکتر شیرمردی{{if .Mock}} · آزمایشی{{end}}</header>
-    <h1>{{.Title}}</h1>
-    {{if .Message}}<p>{{.Message}}</p>{{end}}
-    <dl>
-      <dt>شرح سفارش</dt>
-      <dd>{{.Payment.Description}}</dd>
-      <dt>مبلغ</dt>
-      <dd><strong>{{.Amount}}</strong> {{.Unit}}</dd>
-      {{if .Payment.BankReference}}<dt>شماره مرجع</dt><dd><bdi>{{.Payment.BankReference}}</bdi></dd>{{end}}
-    </dl>
-    {{if eq .Page "checkout"}}
-    <form method="post"><button type="submit">{{if .Mock}}ادامه به پرداخت آزمایشی{{else}}انتقال به سداد{{end}}</button></form>
-    {{else if eq .Page "mock"}}
-    <form method="post"><button type="submit">شبیه‌سازی پرداخت موفق</button></form>
-    {{end}}
-    <nav>
-      {{if eq .Page "result"}}
-        {{if .CanPay}}<a href="/pay/checkout/{{.Payment.CheckoutToken}}">ادامهٔ پرداخت</a>{{end}}
-        {{if .Waiting}}<a href="/pay/result/{{.Payment.CheckoutToken}}">بررسی دوبارهٔ وضعیت</a>{{end}}
-      {{end}}
-      {{if .ReturnURL}}<a href="{{.ReturnURL}}" rel="noreferrer">بازگشت به برنامه</a>{{end}}
-    </nav>
+
+  <main id="loader" class="spinner" role="status" aria-label="{{.Title}}" aria-busy="true">
+    <div class="sr-only">
+      {{.Payment.Description}}، {{.Amount}} {{.Unit}}
+      {{if .Message}} · {{.Message}}{{end}}
+    </div>
+    <span style="--i:0"></span>
+    <span style="--i:1"></span>
+    <span style="--i:2"></span>
+    <span style="--i:3"></span>
+    <span style="--i:4"></span>
+    <span style="--i:5"></span>
+    <span style="--i:6"></span>
+    <span style="--i:7"></span>
+    <span style="--i:8"></span>
+    <span style="--i:9"></span>
+    <span style="--i:10"></span>
+    <span style="--i:11"></span>
   </main>
+
+  {{if or (eq .Page "checkout") (eq .Page "mock")}}
+  <form id="payment-form" method="post" hidden></form>
+  {{else if eq .Page "result"}}
+    {{if .ReturnURL}}<a id="return-url" href="{{.ReturnURL}}" rel="noreferrer" hidden></a>{{end}}
+    {{if .Waiting}}<a id="poll-url" href="/pay/result/{{.Payment.CheckoutToken}}" hidden></a>{{end}}
+  {{end}}
+
+  <script nonce="{{.Nonce}}">
+    (() => {
+      "use strict";
+
+      const POLL_INTERVAL = 3000;
+      const MAX_POLL_ATTEMPTS = 20;
+
+      const loader = document.getElementById("loader");
+      const form = document.getElementById("payment-form");
+      const returnLink = document.getElementById("return-url");
+      const pollLink = document.getElementById("poll-url");
+
+      let transitioning = false;
+
+      function stopLoader() {
+        loader.classList.add("is-stopped");
+        loader.setAttribute("aria-busy", "false");
+      }
+
+      function getSafeURL(element) {
+        if (!element) return null;
+
+        const href = element.getAttribute("href");
+
+        if (!href || href.startsWith("#")) {
+          return null;
+        }
+
+        try {
+          const url = new URL(href, window.location.href);
+
+          if (
+            url.protocol !== "https:" &&
+            url.protocol !== "http:"
+          ) {
+            return null;
+          }
+
+          return url;
+        } catch {
+          return null;
+        }
+      }
+
+      function redirect(url) {
+        if (transitioning || !url) return false;
+
+        transitioning = true;
+        window.location.replace(url.href);
+
+        return true;
+      }
+
+      function submitPayment() {
+        if (transitioning) return;
+
+        transitioning = true;
+        form.submit();
+      }
+
+      function returnToApplication() {
+        const url = getSafeURL(returnLink);
+        if (!url) {
+          stopLoader();
+          return;
+        }
+        document.querySelector('meta[name="referrer"]').content = "no-referrer";
+        redirect(url);
+      }
+
+      function pollPaymentStatus() {
+        const url = getSafeURL(pollLink);
+
+        if (!url || url.origin !== window.location.origin) {
+          returnToApplication();
+          return;
+        }
+
+        const currentURL = new URL(window.location.href);
+
+        const rawAttempts = Number(
+          currentURL.searchParams.get("_poll") || "0"
+        );
+
+        const attempts =
+          Number.isSafeInteger(rawAttempts) &&
+            rawAttempts >= 0
+            ? rawAttempts
+            : 0;
+
+        if (attempts >= MAX_POLL_ATTEMPTS) {
+          returnToApplication();
+          return;
+        }
+
+        url.searchParams.set(
+          "_poll",
+          String(attempts + 1)
+        );
+
+        window.setTimeout(() => {
+          redirect(url);
+        }, POLL_INTERVAL);
+      }
+
+      function init() {
+        if (form) {
+          submitPayment();
+          return;
+        }
+
+        if (pollLink) {
+          pollPaymentStatus();
+          return;
+        }
+
+        returnToApplication();
+      }
+
+      window.setTimeout(init, 50);
+
+    })();
+  </script>
+
 </body>
+
 </html>

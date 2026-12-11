@@ -96,6 +96,13 @@ func TestMockCheckoutAndBackup(t *testing.T) {
 	if page.Code != 200 || !strings.Contains(page.Body.String(), "۱۲۵٬۰۰۰") {
 		t.Fatalf("checkout page status %d", page.Code)
 	}
+	nonce := assertSpinnerPage(t, page)
+	if !strings.Contains(page.Body.String(), `<form id="payment-form" method="post" hidden>`) {
+		t.Fatal("checkout has no form for automatic submission")
+	}
+	if nextNonce := assertSpinnerPage(t, request(handler, "GET", created.CheckoutURL, "", "", "")); nonce == nextNonce {
+		t.Fatal("checkout reused a script nonce")
+	}
 	start := request(handler, "POST", created.CheckoutURL, "", "", "")
 	if start.Code != 303 || !strings.HasPrefix(start.Header().Get("Location"), "/pay/mock/") {
 		t.Fatal(start.Code, start.Header())
@@ -113,6 +120,7 @@ func TestMockCheckoutAndBackup(t *testing.T) {
 	if result.Code != 200 || !strings.Contains(result.Body.String(), "پرداخت موفق") {
 		t.Fatalf("result page status %d", result.Code)
 	}
+	assertSpinnerPage(t, result)
 	final := decodePayment(t, request(handler, "GET", createPath+"/"+created.ID, "", "", sampleAPIKey), 200)
 	if final.Status != paid || final.BankReference != "mock-42" {
 		t.Fatalf("unexpected result: %#v", final)
@@ -148,6 +156,80 @@ func TestMockCheckoutAndBackup(t *testing.T) {
 	var orderID int64
 	if err := restored.db.QueryRow("SELECT order_id FROM payments WHERE id=?", next.ID).Scan(&orderID); err != nil || orderID != 43 {
 		t.Fatal(orderID, err)
+	}
+}
+
+func assertSpinnerPage(t *testing.T, page *httptest.ResponseRecorder) string {
+	t.Helper()
+	body := page.Body.String()
+	if page.Code != 200 || !strings.Contains(body, `id="loader" class="spinner"`) || strings.Contains(body, "<button") {
+		t.Fatal("expected a spinner page without buttons")
+	}
+	_, after, found := strings.Cut(body, `<script nonce="`)
+	nonce, _, closed := strings.Cut(after, `"`)
+	if !found || !closed || len(nonce) != 32 || !strings.Contains(page.Header().Get("Content-Security-Policy"), "script-src 'nonce-"+nonce+"'") {
+		t.Fatal("the automatic checkout script must be allowed by the page CSP")
+	}
+	return nonce
+}
+
+func TestLegacyPaymentReturnURL(t *testing.T) {
+	cfg := testConfig(t, "mock", "")
+	cfg.Clients["pilot"] = cfg.Clients["mushroom"]
+	delete(cfg.Clients, "mushroom")
+	ctx := context.Background()
+
+	old := openTestGateway(t, cfg)
+	handler := old.Handler()
+	created := decodePayment(t, request(handler, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 201)
+	checkoutURL, err := url.Parse(created.CheckoutURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := request(handler, "POST", created.CheckoutURL, "", "", "")
+	settled := request(handler, "POST", start.Header().Get("Location"), "", "", "")
+	if start.Code != 303 || settled.Code != 303 {
+		t.Fatalf("could not complete payment before migration: %d / %d", start.Code, settled.Code)
+	}
+	// Match the table on installations that predate per-payment return URLs.
+	if _, err := old.db.ExecContext(ctx, "ALTER TABLE payments DROP COLUMN return_url"); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	g := openTestGateway(t, cfg)
+	handler = g.Handler()
+	resultPath := strings.Replace(checkoutURL.Path, "/checkout/", "/result/", 1)
+	result := request(handler, "GET", resultPath, "", "", "")
+	if result.Code != 200 || !strings.Contains(result.Body.String(), `id="return-url" href="`+cfg.Origin+`"`) {
+		t.Fatal("a legacy result must return to the existing pilot's public origin")
+	}
+
+	destination := cfg.Origin + "/store/order-success?orderId=order-1"
+	withReturn := func(target string) string {
+		return strings.TrimSuffix(paymentJSON, "}") + `,"returnUrl":"` + target + `"}`
+	}
+	if response := request(handler, "POST", createPath, "application/json", withReturn("https://other.example/store/order-success"), sampleAPIKey); response.Code != 400 {
+		t.Fatalf("legacy pilot accepted a different origin: HTTP %d", response.Code)
+	}
+	if response := request(handler, "POST", createPath, "application/json", withReturn(destination), cfg.Clients["mana"].APIKey); response.Code != 400 {
+		t.Fatalf("unconfigured client inherited the pilot origin: HTTP %d", response.Code)
+	}
+	for _, body := range []string{withReturn(destination), withReturn(destination), paymentJSON} {
+		got := decodePayment(t, request(handler, "POST", createPath, "application/json", body, sampleAPIKey), 200)
+		if got.ID != created.ID || got.Status != paid || got.CheckoutURL != created.CheckoutURL {
+			t.Fatalf("retry changed the original payment: %#v", got)
+		}
+	}
+	result = request(handler, "GET", resultPath, "", "", "")
+	if result.Code != 200 || !strings.Contains(result.Body.String(), `id="return-url" href="`+destination+`"`) {
+		t.Fatal("the migrated payment did not retain the caller's validated destination")
+	}
+	conflict := request(handler, "POST", createPath, "application/json", withReturn(cfg.Origin+"/account/wallet"), sampleAPIKey)
+	if conflict.Code != 409 {
+		t.Fatalf("retry replaced a stored return destination: HTTP %d", conflict.Code)
 	}
 }
 
