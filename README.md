@@ -94,13 +94,17 @@ For a restore rehearsal, use an isolated copy with gateway traffic and external 
 
 `.github/workflows/publish-image.yml` runs tests and `go vet` on pull requests. A push to `main` or a `v*` tag builds the `linux/amd64` image and publishes it to `ghcr.io/drshirmardi/payment-gateway`. The installer pulls `:main` by default and pins the resolved digest in its config. To install a specific CI image on every server, pass its digest with `GATEWAY_IMAGE_DIGEST=sha256:...`.
 
-Before installing on the original server, restrict TCP `38473` to Production `62.3.41.75/32` in both the provider and host firewalls. Run this command as root on the original server:
+For a fresh install, run this command as root on the Gateway server:
 
 ```bash
 curl -fsSLo /root/payment-gateway-install.sh https://raw.githubusercontent.com/Drshirmardi/payment-gateway/main/deploy/install.sh && chmod 700 /root/payment-gateway-install.sh && bash /root/payment-gateway-install.sh
 ```
 
-Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints a generated pilot API key. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist.
+Review the displayed settings and confirm with `y`. After the image is available, enter the merchant ID, terminal ID and hidden terminal key. Keep all leading zeros in both IDs. The installer checks `/healthz` and prints the generated client API key once. It saves live credentials in `/etc/payment-gateway/payment.env` with mode `0600` and stops if installation files or data already exist.
+
+The default publishes only `127.0.0.1:38473`. On the Gateway server, configure the local Caddy HTTPS site to proxy there, then check `https://gateway-api.drshirmardi.com/healthz` from Production. For the temporary direct HTTP setup in the VPS guide, restrict TCP `38473` to `62.3.41.75/32` in both firewalls and explicitly run `GATEWAY_BIND_IP=87.248.156.103 bash /root/payment-gateway-install.sh`.
+
+On an existing installation, take a SQLite backup and update the pinned `GATEWAY_IMAGE` in `payment.env` to the new published digest. Pull it and recreate only the Gateway service with the existing Compose file. Keep the existing SQLite directory, client API keys and Sadad credentials. To finish a TLS cutover, verify that Production uses the HTTPS proxy before removing the old public port mapping.
 
 If GHCR requires authentication, use a GitHub username with access to the package and a classic personal access token with `read:packages`. Repository and package visibility are set separately.
 
