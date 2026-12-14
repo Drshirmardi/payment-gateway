@@ -12,14 +12,21 @@ const bankLease = 30 * time.Second
 const sadadPaymentWindow = 15 * time.Minute
 const sadadReconciliationWindow = 30 * time.Minute
 const sadadVerifyInterval = 2 * time.Minute
+const pendingCheckoutWindow = 15 * time.Minute
+
+var callbackVerifyOffsets = [...]time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
 
 func (g *Gateway) start(ctx context.Context, token string) (payment, error) {
 	now := time.Now().Unix()
 	due := now + int64(bankLease.Seconds())
 	p, err := readPayment(g.db.QueryRowContext(ctx, `UPDATE payments
 		SET status='STARTING',verify_after=?,updated_at=?,bank_started_at=?
-		WHERE checkout_token=? AND status='PENDING' RETURNING `+paymentColumns, due, now, now, token))
+		WHERE checkout_token=? AND status='PENDING' AND created_at>? RETURNING `+paymentColumns,
+		due, now, now, token, now-int64(pendingCheckoutWindow.Seconds())))
 	if errors.Is(err, sql.ErrNoRows) {
+		if expireErr := g.expirePendingToken(ctx, token, now-int64(pendingCheckoutWindow.Seconds())); expireErr != nil {
+			return payment{}, expireErr
+		}
 		return g.byCheckout(ctx, token)
 	}
 	if err != nil {
@@ -90,18 +97,22 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 		case "101":
 			return g.settle(ctx, p.OrderID, failed, reply.Code, "", lease)
 		case "-1":
-			// A token can still be unpaid while the customer is on the bank page.
-			if p.BankStartedAt > 0 && now-p.BankStartedAt >= int64(sadadReconciliationWindow.Seconds()) {
-				return g.settle(ctx, p.OrderID, failed, reply.Code, "", lease)
-			}
+			// An inconclusive response must not be converted into a final failure.
+			// Keep reconciling for the bounded recovery window; a later success wins.
 		}
 	}
 	now = time.Now().Unix()
 	if verifyErr != nil {
 		slog.Warn("Sadad verify unavailable", "order", p.OrderID)
 	}
+	if p.BankStartedAt > 0 && now-p.BankStartedAt >= int64(sadadReconciliationWindow.Seconds()) {
+		_, err = g.db.ExecContext(ctx, `UPDATE payments
+			SET status='REQUIRES_RECONCILIATION',bank_code=?,verify_after=NULL,verify_lease_until=NULL,updated_at=?
+			WHERE order_id=? AND verify_lease_until=?`, reply.Code, now, p.OrderID, lease)
+		return err
+	}
 	reconciliationCutoff := now - int64(sadadReconciliationWindow.Seconds())
-	nextVerify := min(now+int64(sadadVerifyInterval.Seconds()), p.BankStartedAt+int64(sadadReconciliationWindow.Seconds()))
+	nextVerify := min(nextVerificationAt(p, now), p.BankStartedAt+int64(sadadReconciliationWindow.Seconds()))
 	_, err = g.db.ExecContext(ctx, `UPDATE payments
 		SET status=CASE WHEN NOT ? AND bank_started_at>? THEN status ELSE 'REQUIRES_RECONCILIATION' END,
 		bank_code=?,verify_after=CASE WHEN bank_started_at>? THEN ? END,verify_lease_until=NULL,updated_at=?
@@ -111,6 +122,9 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 
 func (g *Gateway) reconcile(ctx context.Context) error {
 	now := time.Now().Unix()
+	if err := g.expireUnstarted(ctx, now-int64(pendingCheckoutWindow.Seconds())); err != nil {
+		return err
+	}
 	// A crash or timeout after sending PaymentRequest cannot safely issue it again.
 	if _, err := g.db.ExecContext(ctx, `UPDATE payments SET status='REQUIRES_RECONCILIATION',verify_after=NULL,updated_at=?
 		WHERE status='STARTING' AND verify_after<=?`, now, now); err != nil {
@@ -132,4 +146,16 @@ func (g *Gateway) reconcile(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func nextVerificationAt(p payment, now int64) int64 {
+	if p.CallbackReceivedAt > 0 && p.CallbackReason != "" {
+		elapsed := time.Duration(now-p.CallbackReceivedAt) * time.Second
+		for _, offset := range callbackVerifyOffsets {
+			if elapsed < offset {
+				return p.CallbackReceivedAt + int64(offset.Seconds())
+			}
+		}
+	}
+	return now + int64(sadadVerifyInterval.Seconds())
 }

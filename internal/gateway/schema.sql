@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS payments (
     verify_after INTEGER,
     verify_lease_until INTEGER,
     bank_started_at INTEGER NOT NULL DEFAULT 0,
+    callback_received_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE (client, reference)
