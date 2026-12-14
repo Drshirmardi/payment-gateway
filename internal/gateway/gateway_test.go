@@ -445,6 +445,77 @@ func TestAmbiguousBankRequestAndProofMismatch(t *testing.T) {
 	}
 }
 
+func TestStalePendingCheckoutExpiresWithoutContactingSadad(t *testing.T) {
+	g := openTestGateway(t, testConfig(t, "live", ""))
+	bank := &failingBank{}
+	g.bank = bank
+	p, _, err := g.create(context.Background(), "mushroom", createPayment{
+		Reference: "stale-checkout", Amount: 1250000, Description: "Test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.db.Exec(`UPDATE payments SET created_at=? WHERE order_id=?`,
+		time.Now().Add(-pendingCheckoutWindow-time.Second).Unix(), p.OrderID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := g.start(context.Background(), p.CheckoutToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != failed || got.BankCode != "PAYMENT_EXPIRED" || bank.requests != 0 {
+		t.Fatalf("stale checkout started at Sadad: status=%s code=%s requests=%d", got.Status, got.BankCode, bank.requests)
+	}
+}
+
+type lateSuccessBank struct{ verifies int }
+
+func (*lateSuccessBank) request(context.Context, payment) (bankReply, error) {
+	return bankReply{Code: "0", Token: "late-success-token"}, nil
+}
+
+func (b *lateSuccessBank) verify(context.Context, string) (bankReply, error) {
+	b.verifies++
+	if b.verifies == 1 {
+		return bankReply{Code: "-1"}, nil
+	}
+	return bankReply{Code: "100", OrderID: 42, Amount: 1250000, Reference: "late-ref"}, nil
+}
+
+func (*lateSuccessBank) purchaseURL(payment) string { return "https://bank.example/checkout" }
+
+func TestInconclusiveCancellationCanStillSettleLateSuccess(t *testing.T) {
+	g := openTestGateway(t, testConfig(t, "live", ""))
+	bank := &lateSuccessBank{}
+	g.bank = bank
+	h := g.Handler()
+	p := decodePayment(t, request(h, "POST", createPath, "application/json", paymentJSON, sampleAPIKey), 201)
+	request(h, "POST", p.CheckoutURL, "", "", "")
+
+	callback := request(h, "POST", "/pay/callback/sadad", "application/x-www-form-urlencoded",
+		"OrderId=42&Token=late-success-token&ResCode=17", "")
+	if callback.Code != http.StatusSeeOther {
+		t.Fatalf("callback status = %d", callback.Code)
+	}
+	first := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
+	if first.Status != reconciliation || first.CancellationPending != true {
+		t.Fatalf("inconclusive cancellation was finalized: %#v", first)
+	}
+
+	if _, err := g.db.Exec(`UPDATE payments SET callback_received_at=?,verify_after=? WHERE order_id=?`,
+		time.Now().Add(-31*time.Second).Unix(), time.Now().Add(-time.Second).Unix(), 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	final := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
+	if final.Status != paid || final.BankReference != "late-ref" || bank.verifies != 2 {
+		t.Fatalf("late successful verification was not retained: %#v (verify calls=%d)", final, bank.verifies)
+	}
+}
+
 func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 	for _, scenario := range []struct {
 		name, callback, verifyCode, wantStatus, reason string
@@ -456,7 +527,7 @@ func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 		{"ordinary failure", "rescode=-1&SwitchResCode=51", "101", failed, "PAYMENT_EXPIRED", false},
 		{"ordinary failure with inconclusive verify", "rescode=-1&SwitchResCode=51", "-1", reconciliation, "", false},
 		{"paid despite browser cancellation", "rescode=-1&SwitchResCode=17", "100", paid, "", false},
-		{"abandoned legacy order", "", "-1", failed, "PAYMENT_EXPIRED", false},
+		{"abandoned legacy order stays reconcilable", "", "-1", reconciliation, "", false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var creates, verifies atomic.Int32

@@ -33,16 +33,16 @@ Content-Type: application/json
 
 The status is `201` on creation and `200` on an idempotent retry. Reusing the same client reference with a different amount or description returns `409`. A retry may add the first explicit return URL to an existing payment. A retry that omits the URL reuses the saved destination, while a different explicit URL returns `409` once a destination is saved. Each product assigns a stable, opaque reference before calling the gateway. The product backend supplies a whole amount in **IRR**, from 1 to 9,007,199,254,740,991. Keep personal information out of references and payment descriptions.
 
-The response contains `paymentId`, `reference`, `amount`, `currency`, `status`, `checkoutUrl` and `checkoutReady`. Open the existing checkout URL when `checkoutReady` is true. If `cancellationPending` is true, Sadad's browser return reported cancellation and Verify has yet to confirm a terminal result. The status response may also include `bankReference`, `providerResultCode`, and for failed payments, `failureReason` (`USER_CANCELLED` or `PAYMENT_EXPIRED`). Treat the checkout URL as a bearer link.
+The response contains `paymentId`, `reference`, `amount`, `currency`, `status`, `checkoutUrl` and `checkoutReady`. Open the existing checkout URL when `checkoutReady` is true. If `cancellationPending` is true, Sadad's browser return reported cancellation and Verify has yet to confirm a terminal result. The status response may also include `bankReference`, `providerResultCode`, and for failed payments, `failureReason` (`USER_CANCELLED`, `PAYMENT_EXPIRED` or `PAYMENT_FAILED`). Treat the checkout URL as a bearer link.
 
 | Status | Meaning |
 | --- | --- |
-| `PENDING` | Created and waiting for the customer to start bank checkout. |
+| `PENDING` | Created and waiting for the customer to start bank checkout. Expires after 15 minutes if checkout was never started. |
 | `STARTING` | The gateway claimed the order and is requesting a bank token. |
 | `REDIRECT_READY` | The bank issued a token and checkout can continue with it. |
 | `REQUIRES_RECONCILIATION` | The result is uncertain or Verify is in progress. Hold fulfillment and avoid charging again. |
 | `PAID` | Server-side Verify confirmed the amount and bank order number. |
-| `FAILED` | The bank rejected creation, returned a terminal Verify result, or found no transaction after the reconciliation window. |
+| `FAILED` | The bank rejected checkout creation or Verify returned a terminal non-success result. An inconclusive result remains in `REQUIRES_RECONCILIATION`. |
 
 Product backends should grant access or fulfill an order only after they match their own reference and amount to a `PAID` result. Apply fulfillment in a transaction with a uniqueness check on the gateway payment ID. The browser return is for navigation. The status endpoint remains available if the browser closes or a notification is delayed.
 
@@ -80,7 +80,7 @@ SELECT GREATEST(
 COMMIT;
 ```
 
-The worker retries uncertain Verify calls for payments with a known bank token on a two-minute schedule. Automatic retries stop after the 30-minute reconciliation window or a proof mismatch. An authenticated status request can recheck older payments with a known token, subject to a cooldown. A timed-out PaymentRequest without a bank token remains in `REQUIRES_RECONCILIATION`; compare its stored bank order ID with the merchant records before authorizing a replacement. A matched negative callback closes the existing bank checkout and code `17` is a cancellation hint. The final result still comes from Sadad Verify. The browser result page displays a return link without polling. Before changing terminal credentials, resolve pending payments under the old credentials.
+The worker retries uncertain Verify calls for payments with a known bank token. A returned unsuccessful checkout is checked at 5, 15 and 30 seconds. An inconclusive network failure remains in reconciliation and retries on a two-minute schedule up to the 30-minute window. Unstarted `PENDING` checkouts expire after 15 minutes. An authenticated status request can recheck older payments with a known token, subject to a cooldown. A timed-out PaymentRequest without a bank token remains in `REQUIRES_RECONCILIATION`; compare its stored bank order ID with the merchant records before authorizing a replacement. A matched negative callback closes the existing bank checkout and code `17` is a cancellation hint. The final result still comes from Sadad Verify. The browser result page displays a return link without polling. Before changing terminal credentials, resolve pending payments under the old credentials.
 
 ## Backup and restore
 

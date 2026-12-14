@@ -28,7 +28,7 @@ const (
 	failed         = "FAILED"
 )
 
-const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference,return_url,callback_reason,bank_started_at"
+const paymentColumns = "order_id,id,checkout_token,client,reference,amount,description,status,COALESCE(bank_token,''),bank_code,bank_reference,return_url,callback_reason,bank_started_at,callback_received_at"
 
 type payment struct {
 	OrderID                                                            int64
@@ -36,7 +36,7 @@ type payment struct {
 	Amount                                                             int64
 	Description, Status, BankToken, BankCode, BankReference, ReturnURL string
 	CallbackReason                                                     string
-	BankStartedAt                                                      int64
+	BankStartedAt, CallbackReceivedAt                                  int64
 }
 
 type createPayment struct {
@@ -65,7 +65,11 @@ func (p payment) view(origin string) paymentView {
 	if p.Status == failed {
 		if p.CallbackReason == "USER_CANCELLED" {
 			reason = p.CallbackReason
-		} else if p.BankToken != "" && (p.BankCode == "101" || p.BankCode == "-1") {
+		} else if p.BankCode == "PAYMENT_EXPIRED" || (p.BankToken != "" && p.BankCode == "101") {
+			reason = "PAYMENT_EXPIRED"
+		} else if p.BankToken != "" && p.BankCode == "-1" && p.CallbackReason != "" {
+			reason = "PAYMENT_FAILED"
+		} else if p.BankToken != "" && p.BankCode == "-1" {
 			reason = "PAYMENT_EXPIRED"
 		}
 	}
@@ -92,7 +96,7 @@ type scanner interface{ Scan(...any) error }
 
 func readPayment(row scanner) (p payment, err error) {
 	err = row.Scan(&p.OrderID, &p.ID, &p.CheckoutToken, &p.Client, &p.Reference, &p.Amount,
-		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference, &p.ReturnURL, &p.CallbackReason, &p.BankStartedAt)
+		&p.Description, &p.Status, &p.BankToken, &p.BankCode, &p.BankReference, &p.ReturnURL, &p.CallbackReason, &p.BankStartedAt, &p.CallbackReceivedAt)
 	return
 }
 
@@ -133,6 +137,10 @@ func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64)
 	}
 	if err := ensurePaymentColumn(ctx, tx, "callback_reason",
 		"ALTER TABLE payments ADD COLUMN callback_reason TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensurePaymentColumn(ctx, tx, "callback_received_at",
+		"ALTER TABLE payments ADD COLUMN callback_received_at INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_settings (id,mode,next_order_id) VALUES (1,?,?)
@@ -260,6 +268,85 @@ func (g *Gateway) settle(ctx context.Context, orderID int64, status, code, refer
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO outbox (payment_id,payload,next_at) VALUES (?,?,?)", p.ID, string(payload), now); err != nil {
 			return fmt.Errorf("queue payment notification: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+func (g *Gateway) expireUnstarted(ctx context.Context, cutoff int64) error {
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT order_id FROM payments WHERE status='PENDING' AND created_at<=? ORDER BY created_at LIMIT 100`, cutoff)
+	if err != nil {
+		return err
+	}
+	var orderIDs []int64
+	for rows.Next() {
+		var id int64
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		orderIDs = append(orderIDs, id)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	for _, orderID := range orderIDs {
+		p, updateErr := readPayment(tx.QueryRowContext(ctx, `UPDATE payments SET status='FAILED',bank_code='PAYMENT_EXPIRED',updated_at=?
+			WHERE order_id=? AND status='PENDING' AND created_at<=? RETURNING `+paymentColumns, time.Now().Unix(), orderID, cutoff))
+		if errors.Is(updateErr, sql.ErrNoRows) {
+			continue
+		}
+		if updateErr != nil {
+			return updateErr
+		}
+		if g.clients[p.Client].WebhookURL != "" {
+			event := webhookEvent{ID: p.ID + "." + failed, Type: "payment.failed", Client: p.Client, PaymentID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR", Status: failed}
+			payload, marshalErr := json.Marshal(event)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			if _, err = tx.ExecContext(ctx, "INSERT INTO outbox (payment_id,payload,next_at) VALUES (?,?,?)", p.ID, string(payload), time.Now().Unix()); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (g *Gateway) expirePendingToken(ctx context.Context, token string, cutoff int64) error {
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	p, err := readPayment(tx.QueryRowContext(ctx, `UPDATE payments
+		SET status='FAILED',bank_code='PAYMENT_EXPIRED',updated_at=?
+		WHERE checkout_token=? AND status='PENDING' AND created_at<=? RETURNING `+paymentColumns,
+		time.Now().Unix(), token, cutoff))
+	if errors.Is(err, sql.ErrNoRows) {
+		return tx.Commit()
+	}
+	if err != nil {
+		return err
+	}
+	if g.clients[p.Client].WebhookURL != "" {
+		event := webhookEvent{ID: p.ID + "." + failed, Type: "payment.failed", Client: p.Client,
+			PaymentID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR", Status: failed}
+		payload, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO outbox (payment_id,payload,next_at) VALUES (?,?,?)", p.ID, string(payload), time.Now().Unix()); err != nil {
+			return fmt.Errorf("queue expired payment notification: %w", err)
 		}
 	}
 	return tx.Commit()

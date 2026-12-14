@@ -264,15 +264,22 @@ func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
 		slog.Info("Sadad returned a non-success result", "order", p.OrderID, "code", code, "switch_code", switchCode)
 	}
 	verifyNow := code == 0
+	if code == 0 {
+		if _, err := g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason=CASE WHEN callback_reason='' THEN 'BANK_SUCCESS' ELSE callback_reason END,
+			callback_received_at=CASE WHEN callback_received_at=0 THEN ? ELSE callback_received_at END WHERE order_id=?`, time.Now().Unix(), p.OrderID); err != nil {
+			unavailable(w, err)
+			return
+		}
+	}
 	if code != 0 {
 		reason := "BANK_RETURNED"
 		if code == 17 || switchCode == 17 {
 			reason = "USER_CANCELLED"
 		}
 		// Keep the returned token out of checkout. Only Verify can settle the payment.
-		result, err := g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason=?
+		result, err := g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason=?,callback_received_at=CASE WHEN callback_received_at=0 THEN ? ELSE callback_received_at END
 			WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
-			AND (callback_reason='' OR (callback_reason='BANK_RETURNED' AND ?='USER_CANCELLED'))`, reason, p.OrderID, reason)
+			AND (callback_reason='' OR (callback_reason='BANK_RETURNED' AND ?='USER_CANCELLED'))`, reason, time.Now().Unix(), p.OrderID, reason)
 		if err != nil {
 			unavailable(w, err)
 			return
