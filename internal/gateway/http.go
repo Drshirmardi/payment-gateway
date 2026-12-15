@@ -265,7 +265,7 @@ func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
 	defer cancel()
 	result, err := g.db.ExecContext(ctx, `UPDATE payments
-		SET callback_reason=?, callback_received_at=?, verify_after=?, status='REQUIRES_RECONCILIATION', updated_at=?
+		SET callback_reason=?, callback_received_at=?, verify_after=?, bank_code='', status='REQUIRES_RECONCILIATION', updated_at=?
 		WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
 		AND bank_code!='VERIFY_MISMATCH'
 		AND (callback_reason='' OR (callback_reason!='BANK_SUCCESS' AND ?='BANK_SUCCESS')

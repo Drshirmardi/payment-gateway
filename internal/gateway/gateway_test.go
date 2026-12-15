@@ -499,7 +499,7 @@ func TestInconclusiveCancellationCanStillSettleLateSuccess(t *testing.T) {
 		t.Fatalf("callback status = %d", callback.Code)
 	}
 	first := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
-	if first.Status != reconciliation || first.CancellationPending != true {
+	if first.Status != reconciliation || first.CancellationPending != true || !first.RetryRequiresConfirmation {
 		t.Fatalf("inconclusive cancellation was finalized: %#v", first)
 	}
 
@@ -511,7 +511,7 @@ func TestInconclusiveCancellationCanStillSettleLateSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	final := decodePayment(t, request(h, "GET", createPath+"/"+p.ID, "", "", sampleAPIKey), 200)
-	if final.Status != paid || final.BankReference != "late-ref" || bank.verifies != 2 {
+	if final.Status != paid || final.BankReference != "late-ref" || bank.verifies != 2 || final.RetryRequiresConfirmation {
 		t.Fatalf("late successful verification was not retained: %#v (verify calls=%d)", final, bank.verifies)
 	}
 }
@@ -686,6 +686,36 @@ func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 			}
 			if creates.Load() != 1 || verifies.Load() != 1 {
 				t.Fatalf("bank received %d creates and %d verifies, expected one each", creates.Load(), verifies.Load())
+			}
+		})
+	}
+}
+
+func TestRetryRequiresNegativeCallbackAndInconclusiveBankReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, callback, code, token string
+		want bool
+	}{
+		{"cancelled", reconciliation, "USER_CANCELLED", "-1", "token", true},
+		{"unsuccessful", reconciliation, "BANK_UNSUCCESSFUL", "-1", "token", true},
+		{"other negative return", reconciliation, "BANK_RETURNED", "-1", "token", true},
+		{"no callback", reconciliation, "", "-1", "token", false},
+		{"success hint", reconciliation, "BANK_SUCCESS", "-1", "token", false},
+		{"verify not completed", reconciliation, "USER_CANCELLED", "", "token", false},
+		{"proof mismatch", reconciliation, "USER_CANCELLED", "VERIFY_MISMATCH", "token", false},
+		{"missing token", reconciliation, "USER_CANCELLED", "-1", "", false},
+		{"confirmed paid", paid, "USER_CANCELLED", "100", "token", false},
+		{"confirmed failed", failed, "USER_CANCELLED", "101", "token", false},
+		{"checkout still resumable", redirectReady, "", "-1", "token", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := payment{Status: tc.status, CallbackReason: tc.callback, BankCode: tc.code, BankToken: tc.token}
+			v := p.view("")
+			if v.RetryRequiresConfirmation != tc.want {
+				t.Fatalf("retry confirmation = %t, want %t", v.RetryRequiresConfirmation, tc.want)
+			}
+			if tc.want && (v.Status != reconciliation || v.Outcome != "" || v.CheckoutReady) {
+				t.Fatalf("retry must not finalize or reopen old checkout: %#v", v)
 			}
 		})
 	}
