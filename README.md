@@ -80,7 +80,11 @@ SELECT GREATEST(
 COMMIT;
 ```
 
-The worker retries uncertain Verify calls for payments with a known bank token. A returned unsuccessful checkout is checked at 5, 15 and 30 seconds. An inconclusive network failure remains in reconciliation and retries on a two-minute schedule up to the 30-minute window. Unstarted `PENDING` checkouts expire after 15 minutes. An authenticated status request can recheck older payments with a known token, subject to a cooldown. A timed-out PaymentRequest without a bank token remains in `REQUIRES_RECONCILIATION`; compare its stored bank order ID with the merchant records before authorizing a replacement. A matched negative callback closes the existing bank checkout and code `17` is a cancellation hint. The final result still comes from Sadad Verify. The browser result page displays a return link without polling. Before changing terminal credentials, resolve pending payments under the old credentials.
+Status GETs and result page refreshes only read stored state. A matched return closes checkout, queues Verify durably and waits up to three seconds for the first attempt. Identical callbacks do not restart verification. A success hint can supersede a negative return. Only a matching server-side Verify can mark a payment paid.
+
+The worker targets 3, 10 and 30 seconds from callback for transient failures, then two-minute intervals. After a negative return and Verify -1, it skips the fast retries, checks at 30 seconds and spaces later checks four minutes apart. Code 17 is a cancellation hint. A missing switch code is distinct from zero. Neither a browser return nor Verify -1 proves cancellation. After 15 minutes from the later of start and return, probes back off exponentially for up to 24 hours (gateway policy). Unresolved records stay in reconciliation for merchant review. A restart also requeues previously unscheduled known-token orders within that window, except proof mismatches. Resolve pending payments before rotating terminal credentials.
+
+Unstarted checkouts expire after 15 minutes. A timed-out PaymentRequest without a bank token requires merchant review. Compare the bank order with merchant records before authorizing a replacement. Terminal API responses and new webhooks include `outcome` (`PAID`, `CANCELLED`, `EXPIRED`, or `FAILED`). Cancellation and expiry retain `status: FAILED` and the existing failure reasons for compatibility. Webhook consumers must deduplicate by event ID.
 
 ## Backup and restore
 
