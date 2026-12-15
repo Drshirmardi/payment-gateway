@@ -58,7 +58,8 @@ type paymentView struct {
 	BankReference       string `json:"bankReference,omitempty"`
 	ResultCode          string `json:"providerResultCode,omitempty"`
 	FailureReason       string `json:"failureReason,omitempty"`
-	CancellationPending bool   `json:"cancellationPending,omitempty"`
+	CancellationPending       bool `json:"cancellationPending,omitempty"`
+	RetryRequiresConfirmation bool `json:"retryRequiresConfirmation,omitempty"`
 }
 
 func (p payment) view(origin string) paymentView {
@@ -94,6 +95,21 @@ func (p payment) view(origin string) paymentView {
 		CheckoutReady: p.Status == pending || p.canResumeBank(),
 		BankReference: p.BankReference, ResultCode: p.BankCode, FailureReason: reason,
 		CancellationPending: p.cancellationPending(),
+		RetryRequiresConfirmation: p.retryRequiresConfirmation(),
+	}
+}
+
+// Retry is a customer action, not a financial conclusion. A negative browser
+// return and Verify -1 may still be followed by a valid late settlement.
+func (p payment) retryRequiresConfirmation() bool {
+	if p.Status != reconciliation || p.BankToken == "" || p.BankCode != "-1" {
+		return false
+	}
+	switch p.CallbackReason {
+	case "USER_CANCELLED", "BANK_UNSUCCESSFUL", "BANK_RETURNED":
+		return true
+	default:
+		return false
 	}
 }
 
