@@ -25,13 +25,19 @@ type webhookEvent struct {
 	Currency      string `json:"currency"`
 	Status        string `json:"status"`
 	BankReference string `json:"bankReference,omitempty"`
+	Outcome       string `json:"outcome,omitempty"`
+	FailureReason string `json:"failureReason,omitempty"`
 }
 
 func (g *Gateway) RunWorkers(ctx context.Context) {
 	var workers sync.WaitGroup
 	for name, run := range map[string]func(context.Context) error{"reconciliation": g.reconcile, "webhooks": g.dispatchWebhooks} {
 		workers.Go(func() {
-			ticker := time.NewTicker(5 * time.Second)
+			interval := 5 * time.Second
+			if name == "reconciliation" {
+				interval = time.Second
+			}
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
 				if ctx.Err() != nil {

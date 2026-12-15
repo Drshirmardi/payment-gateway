@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -165,18 +166,7 @@ func (g *Gateway) getPayment(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, err)
 		return
 	}
-	// The worker handles active payments. This narrowly recovers older orders
-	// after automatic reconciliation has ended.
-	if g.mode == "live" && p.BankToken != "" && (p.Status == redirectReady || p.Status == reconciliation) &&
-		p.BankStartedAt > 0 && time.Now().Unix()-p.BankStartedAt >= int64(sadadReconciliationWindow.Seconds()) {
-		if err = g.verify(r.Context(), p.OrderID, false); err == nil {
-			p, err = g.byCheckout(r.Context(), p.CheckoutToken)
-		}
-		if err != nil {
-			unavailable(w, err)
-			return
-		}
-	}
+
 	writeJSON(w, 200, p.view(g.origin))
 }
 
@@ -259,42 +249,50 @@ func (g *Gateway) callback(w http.ResponseWriter, r *http.Request) {
 		unavailable(w, err)
 		return
 	}
-	switchCode, _ := strconv.ParseInt(fields["switchrescode"], 10, 32)
-	if code != 0 {
-		slog.Info("Sadad returned a non-success result", "order", p.OrderID, "code", code, "switch_code", switchCode)
+	reason := "BANK_RETURNED"
+	switchCode, switchErr := strconv.ParseInt(fields["switchrescode"], 10, 32)
+	switch {
+	case code == 0:
+		reason = "BANK_SUCCESS"
+	case code == 17 || (switchErr == nil && switchCode == 17):
+		reason = "USER_CANCELLED"
+	case code == -1 && (fields["switchrescode"] == "" || (switchErr == nil && switchCode == 0)):
+		reason = "BANK_UNSUCCESSFUL"
 	}
-	verifyNow := code == 0
-	if code == 0 {
-		if _, err := g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason=CASE WHEN callback_reason='' THEN 'BANK_SUCCESS' ELSE callback_reason END,
-			callback_received_at=CASE WHEN callback_received_at=0 THEN ? ELSE callback_received_at END WHERE order_id=?`, time.Now().Unix(), p.OrderID); err != nil {
-			unavailable(w, err)
-			return
-		}
+	// Commit the work before contacting Sadad. A success hint can supersede a
+	// negative return, but browser retries must not reset the schedule.
+	now := time.Now().Unix()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Second)
+	defer cancel()
+	result, err := g.db.ExecContext(ctx, `UPDATE payments
+		SET callback_reason=?, callback_received_at=?, verify_after=?, status='REQUIRES_RECONCILIATION', updated_at=?
+		WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
+		AND bank_code!='VERIFY_MISMATCH'
+		AND (callback_reason='' OR (callback_reason!='BANK_SUCCESS' AND ?='BANK_SUCCESS')
+		     OR (callback_reason IN ('BANK_RETURNED','BANK_UNSUCCESSFUL') AND ?='USER_CANCELLED'))`,
+		reason, now, now, now, p.OrderID, reason, reason)
+	if err != nil {
+		unavailable(w, err)
+		return
 	}
-	if code != 0 {
-		reason := "BANK_RETURNED"
-		if code == 17 || switchCode == 17 {
-			reason = "USER_CANCELLED"
-		}
-		// Keep the returned token out of checkout. Only Verify can settle the payment.
-		result, err := g.db.ExecContext(r.Context(), `UPDATE payments SET callback_reason=?,callback_received_at=CASE WHEN callback_received_at=0 THEN ? ELSE callback_received_at END
-			WHERE order_id=? AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
-			AND (callback_reason='' OR (callback_reason='BANK_RETURNED' AND ?='USER_CANCELLED'))`, reason, time.Now().Unix(), p.OrderID, reason)
-		if err != nil {
-			unavailable(w, err)
-			return
-		}
-		changed, err := result.RowsAffected()
-		if err != nil {
-			unavailable(w, err)
-			return
-		}
-		verifyNow = changed > 0
+	changed, err := result.RowsAffected()
+	if err != nil {
+		unavailable(w, err)
+		return
 	}
-	if verifyNow {
-		if err := g.verify(r.Context(), p.OrderID, true); err != nil {
-			unavailable(w, err)
-			return
+	if changed > 0 {
+		slog.Info("Sadad browser return", "order", p.OrderID, "code", code, "reason", reason,
+			"switch_code_present", switchErr == nil, "switch_code", switchCode)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := g.verify(context.Background(), p.OrderID, false); err != nil {
+				slog.Error("Sadad callback verification deferred", "order", p.OrderID, "type", errorType(err))
+			}
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
 		}
 	}
 	http.Redirect(w, r, "/pay/result/"+p.CheckoutToken, http.StatusSeeOther)
@@ -309,7 +307,7 @@ func (g *Gateway) result(w http.ResponseWriter, r *http.Request) {
 	message := "برای مشاهدهٔ وضعیت به برنامه برگردید."
 	if p.cancellationPending() {
 		title, message = "انصراف ثبت شد", "نتیجهٔ نهایی در حال بررسی است. وضعیت را در برنامه ببینید."
-	} else if p.Status != paid && p.Status != failed && p.CallbackReason == "BANK_RETURNED" {
+	} else if p.Status != paid && p.Status != failed && (p.CallbackReason == "BANK_RETURNED" || p.CallbackReason == "BANK_UNSUCCESSFUL") {
 		message = "پرداخت در صفحهٔ سداد تکمیل نشد. وضعیت نهایی را در برنامه بررسی کنید."
 	}
 	if p.Status == paid {
@@ -317,7 +315,9 @@ func (g *Gateway) result(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Status == failed {
 		title, message = "پرداخت ناموفق", "این تراکنش نهایی نشد."
-		if p.CallbackReason == "USER_CANCELLED" {
+		if p.view("").Outcome == "EXPIRED" {
+			title, message = "مهلت پرداخت تمام شد", "برای شروع پرداخت جدید به برنامه برگردید."
+		} else if p.CallbackReason == "USER_CANCELLED" {
 			title, message = "پرداخت لغو شد", "برای تلاش دوباره به برنامه برگردید."
 		}
 	}

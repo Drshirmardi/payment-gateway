@@ -516,11 +516,92 @@ func TestInconclusiveCancellationCanStillSettleLateSuccess(t *testing.T) {
 	}
 }
 
+type deadlineBank struct {
+	lateSuccessBank
+	code string
+}
+
+func (b *deadlineBank) verify(context.Context, string) (bankReply, error) {
+	b.verifies++
+	if b.code == "" {
+		return bankReply{}, context.DeadlineExceeded
+	}
+	return bankReply{Code: b.code, OrderID: 42, Amount: 1250000}, nil
+}
+
+func TestCheckoutDeadlineWithoutBrowserReturn(t *testing.T) {
+	for _, tc := range []struct{ code, status, outcome string }{
+		{"101", failed, "EXPIRED"}, {"100", paid, paid}, {"-1", reconciliation, ""}, {"", reconciliation, ""},
+	} {
+		t.Run("verify-"+tc.code, func(t *testing.T) {
+			ctx := context.Background()
+			g := openTestGateway(t, testConfig(t, "live", ""))
+			b := &deadlineBank{code: "-1"}
+			g.bank = b
+			p, _, err := g.create(ctx, "mana", createPayment{Reference: "exit", Amount: 1250000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = g.start(ctx, p.CheckoutToken); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Unix() + 45
+			if _, err = g.db.Exec("UPDATE payments SET bank_started_at=?,verify_after=1", deadline-int64(sadadPaymentWindow.Seconds())); err != nil {
+				t.Fatal(err)
+			}
+			if err = g.reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var due int64
+			if err = g.db.QueryRow("SELECT verify_after FROM payments").Scan(&due); err != nil || due != deadline {
+				t.Fatalf("next verification %d, want deadline %d: %v", due, deadline, err)
+			}
+			before, err := g.byCheckout(ctx, p.CheckoutToken)
+			if err != nil || !before.canResumeBank() {
+				t.Fatal("cannot resume before expiry", err)
+			}
+			// Simulate a restart with an old next attempt scheduled after expiry.
+			if _, err = g.db.Exec("UPDATE payments SET bank_started_at=bank_started_at-60"); err != nil {
+				t.Fatal(err)
+			}
+			b.code = tc.code
+			for range 2 {
+				if err = g.reconcile(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := g.byCheckout(ctx, p.CheckoutToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := after.view("")
+			if v.Status != tc.status || v.Outcome != tc.outcome || v.CheckoutReady || b.verifies != 2 {
+				t.Fatalf("status=%s outcome=%s ready=%t attempts=%d", v.Status, v.Outcome, v.CheckoutReady, b.verifies)
+			}
+			if v.Status == reconciliation {
+				b.code = "0"
+				if _, err = g.db.Exec("UPDATE payments SET verify_after=1"); err != nil {
+					t.Fatal(err)
+				}
+				if err = g.reconcile(ctx); err != nil {
+					t.Fatal(err)
+				}
+				late, err := g.byCheckout(ctx, p.CheckoutToken)
+				if err != nil || late.Status != paid {
+					t.Fatal("lost late settlement", err)
+				}
+			}
+		})
+	}
+}
+
 func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 	for _, scenario := range []struct {
 		name, callback, verifyCode, wantStatus, reason string
 		wantCancellationPending                        bool
 	}{
+		{"negative return with zero switch code", "rescode=-1&SwitchResCode=0", "-1", reconciliation, "", false},
+		{"late success after negative return", "rescode=-1", "100", paid, "", false},
 		{"cancelled", "rescode=-1&SwitchResCode=17", "101", failed, "USER_CANCELLED", false},
 		{"cancellation in primary code", "rescode=17", "101", failed, "USER_CANCELLED", false},
 		{"cancel reported but verify is still inconclusive", "rescode=17", "-1", reconciliation, "", true},
@@ -588,6 +669,19 @@ func TestSadadCancellationAndExpiredPaymentRecovery(t *testing.T) {
 				if got.Status != scenario.wantStatus || got.FailureReason != scenario.reason ||
 					got.CheckoutReady || got.CancellationPending != scenario.wantCancellationPending {
 					t.Fatal(got)
+				}
+			}
+			if scenario.callback == "" {
+				if verifies.Load() != 0 {
+					t.Fatal("reading status contacted Sadad")
+				}
+				if err := g.Close(); err != nil {
+					t.Fatal(err)
+				}
+				g = openTestGateway(t, cfg)
+				g.bank = provider
+				if err := g.reconcile(context.Background()); err != nil {
+					t.Fatal(err)
 				}
 			}
 			if creates.Load() != 1 || verifies.Load() != 1 {

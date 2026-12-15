@@ -52,6 +52,7 @@ type paymentView struct {
 	Amount              int64  `json:"amount"`
 	Currency            string `json:"currency"`
 	Status              string `json:"status"`
+	Outcome             string `json:"outcome,omitempty"`
 	CheckoutURL         string `json:"checkoutUrl"`
 	CheckoutReady       bool   `json:"checkoutReady"`
 	BankReference       string `json:"bankReference,omitempty"`
@@ -73,8 +74,22 @@ func (p payment) view(origin string) paymentView {
 			reason = "PAYMENT_EXPIRED"
 		}
 	}
+	outcome := ""
+	switch p.Status {
+	case paid:
+		outcome = paid
+	case failed:
+		outcome = failed
+		switch reason {
+		case "USER_CANCELLED":
+			outcome = "CANCELLED"
+		case "PAYMENT_EXPIRED":
+			outcome = "EXPIRED"
+		}
+	}
 	return paymentView{
-		ID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR",
+		Outcome: outcome,
+		ID:      p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR",
 		Status: p.Status, CheckoutURL: origin + "/pay/checkout/" + p.CheckoutToken,
 		CheckoutReady: p.Status == pending || p.canResumeBank(),
 		BankReference: p.BankReference, ResultCode: p.BankCode, FailureReason: reason,
@@ -86,10 +101,14 @@ func (p payment) cancellationPending() bool {
 	return p.CallbackReason == "USER_CANCELLED" && (p.Status == redirectReady || p.Status == reconciliation)
 }
 
+func (p payment) bankDeadline() int64 {
+	return p.BankStartedAt + int64(sadadPaymentWindow.Seconds())
+}
+
 func (p payment) canResumeBank() bool {
 	return (p.Status == redirectReady || p.Status == reconciliation) && p.BankToken != "" &&
 		p.CallbackReason == "" && p.BankCode != "VERIFY_MISMATCH" && p.BankStartedAt > 0 &&
-		time.Now().Unix()-p.BankStartedAt < int64(sadadPaymentWindow.Seconds())
+		time.Now().Unix() < p.bankDeadline()
 }
 
 type scanner interface{ Scan(...any) error }
@@ -156,6 +175,16 @@ func initStore(ctx context.Context, db *sql.DB, mode string, firstOrderID int64)
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE gateway_settings SET next_order_id=max(next_order_id,?) WHERE id=1", firstOrderID); err != nil {
 		return err
+	}
+	// Recover previously parked orders after upgrade without requiring an API read.
+	if mode == "live" {
+		now := time.Now().Unix()
+		if _, err := tx.ExecContext(ctx, `UPDATE payments SET verify_after=?
+			WHERE verify_after IS NULL AND bank_token IS NOT NULL AND bank_code!='VERIFY_MISMATCH'
+			AND status IN ('REDIRECT_READY','REQUIRES_RECONCILIATION')
+			AND max(bank_started_at,callback_received_at)>?`, now, now-int64(recoveryWindow.Seconds())); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -262,6 +291,8 @@ func (g *Gateway) settle(ctx context.Context, orderID int64, status, code, refer
 	if g.clients[p.Client].WebhookURL != "" {
 		event := webhookEvent{ID: p.ID + "." + status, Type: "payment." + map[string]string{paid: "paid", failed: "failed"}[status], Client: p.Client,
 			PaymentID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR", Status: status, BankReference: reference}
+		view := p.view("")
+		event.Outcome, event.FailureReason = view.Outcome, view.FailureReason
 		payload, err := json.Marshal(event)
 		if err != nil {
 			return err
@@ -310,6 +341,7 @@ func (g *Gateway) expireUnstarted(ctx context.Context, cutoff int64) error {
 		}
 		if g.clients[p.Client].WebhookURL != "" {
 			event := webhookEvent{ID: p.ID + "." + failed, Type: "payment.failed", Client: p.Client, PaymentID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR", Status: failed}
+			event.Outcome, event.FailureReason = "EXPIRED", "PAYMENT_EXPIRED"
 			payload, marshalErr := json.Marshal(event)
 			if marshalErr != nil {
 				return marshalErr
@@ -341,6 +373,7 @@ func (g *Gateway) expirePendingToken(ctx context.Context, token string, cutoff i
 	if g.clients[p.Client].WebhookURL != "" {
 		event := webhookEvent{ID: p.ID + "." + failed, Type: "payment.failed", Client: p.Client,
 			PaymentID: p.ID, Reference: p.Reference, Amount: p.Amount, Currency: "IRR", Status: failed}
+		event.Outcome, event.FailureReason = "EXPIRED", "PAYMENT_EXPIRED"
 		payload, err := json.Marshal(event)
 		if err != nil {
 			return err
