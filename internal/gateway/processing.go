@@ -137,9 +137,9 @@ func (g *Gateway) verify(ctx context.Context, orderID int64, force bool) error {
 	// Preserve its immediate verification if this attempt was inconclusive.
 	_, err = g.db.ExecContext(ctx, `UPDATE payments
 		SET status=CASE WHEN callback_reason!='' OR bank_started_at<=? THEN 'REQUIRES_RECONCILIATION' ELSE status END,
-		bank_code=?,verify_after=CASE WHEN callback_reason!=? THEN ? ELSE ? END,
+		bank_code=CASE WHEN callback_reason!=? THEN '' ELSE ? END,verify_after=CASE WHEN callback_reason!=? THEN ? ELSE ? END,
 		verify_lease_until=NULL,updated_at=? WHERE order_id=? AND verify_lease_until=?`,
-		now-int64(sadadPaymentWindow.Seconds()), reply.Code, p.CallbackReason, now, due, now, p.OrderID, lease)
+		now-int64(sadadPaymentWindow.Seconds()), p.CallbackReason, reply.Code, p.CallbackReason, now, due, now, p.OrderID, lease)
 	return err
 }
 
